@@ -62,7 +62,10 @@ const withRetryAfter = (message: ApiErrorMessage, seconds: number | null): ApiEr
     return message
   }
 
-  const wait = seconds < 60 ? `${seconds} Sekunden` : `${Math.ceil(seconds / 60)} Minute(n)`
+  const minutes = Math.ceil(seconds / 60)
+  const wait = seconds < 60
+    ? `${seconds} Sekunden`
+    : `${minutes} ${minutes === 1 ? 'Minute' : 'Minuten'}`
   return {
     ...message,
     description: `Steam hat gerade zu viele Anfragen erhalten. Bitte warte etwa ${wait} und versuche es erneut.`
