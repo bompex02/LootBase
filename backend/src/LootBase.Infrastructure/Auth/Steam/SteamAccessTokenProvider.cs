@@ -27,26 +27,37 @@ public sealed class SteamAccessTokenProvider(
 {
     private static readonly TimeSpan RefreshMargin = TimeSpan.FromMinutes(10);
     private static readonly SemaphoreSlim RefreshLock = new(1, 1);
-    private static string? cachedCookie;
-    private static string? cachedAccessToken;
-    private static DateTimeOffset cachedExpiresAt = DateTimeOffset.MinValue;
+    // One immutable snapshot, swapped in a single write, so readers never see
+    // a cookie and token (or expiry) from different refreshes
+    private static volatile CachedSession? cachedSession;
 
     private readonly SteamOptions options = options.Value;
     private readonly IDataProtector refreshTokenProtector = dataProtectionProvider.CreateProtector("SteamMarketRefreshToken");
 
     public async Task<string?> GetMarketCookieAsync(CancellationToken cancellationToken)
     {
-        if (cachedCookie is not null && DateTimeOffset.UtcNow < cachedExpiresAt)
+        return (await GetSessionAsync(cancellationToken))?.Cookie;
+    }
+
+    // The same token also authenticates Steam Web API calls (access_token=...)
+    public async Task<string?> GetAccessTokenAsync(CancellationToken cancellationToken)
+    {
+        return (await GetSessionAsync(cancellationToken))?.AccessToken;
+    }
+
+    private async Task<CachedSession?> GetSessionAsync(CancellationToken cancellationToken)
+    {
+        if (cachedSession is { } session && DateTimeOffset.UtcNow < session.ExpiresAt)
         {
-            return cachedCookie;
+            return session;
         }
 
         await RefreshLock.WaitAsync(cancellationToken);
         try
         {
-            if (cachedCookie is not null && DateTimeOffset.UtcNow < cachedExpiresAt)
+            if (cachedSession is { } fresh && DateTimeOffset.UtcNow < fresh.ExpiresAt)
             {
-                return cachedCookie;
+                return fresh;
             }
 
             var refreshToken = await GetCurrentRefreshTokenAsync(cancellationToken);
@@ -61,12 +72,6 @@ public sealed class SteamAccessTokenProvider(
         {
             RefreshLock.Release();
         }
-    }
-
-    // The same token also authenticates Steam Web API calls (access_token=...)
-    public async Task<string?> GetAccessTokenAsync(CancellationToken cancellationToken)
-    {
-        return await GetMarketCookieAsync(cancellationToken) is null ? null : cachedAccessToken;
     }
 
     private async Task<string?> GetCurrentRefreshTokenAsync(CancellationToken cancellationToken)
@@ -95,7 +100,7 @@ public sealed class SteamAccessTokenProvider(
         }
     }
 
-    private async Task<string?> RefreshAsync(string refreshToken, CancellationToken cancellationToken)
+    private async Task<CachedSession?> RefreshAsync(string refreshToken, CancellationToken cancellationToken)
     {
         var steamId = GetJwtClaim(refreshToken, "sub");
         if (steamId is null)
@@ -148,15 +153,17 @@ public sealed class SteamAccessTokenProvider(
         }
 
         var expiresAtUnix = GetJwtClaim(accessToken, "exp");
-        cachedExpiresAt = expiresAtUnix is not null && long.TryParse(expiresAtUnix, out var exp)
+        var expiresAt = expiresAtUnix is not null && long.TryParse(expiresAtUnix, out var exp)
             ? DateTimeOffset.FromUnixTimeSeconds(exp) - RefreshMargin
             : DateTimeOffset.UtcNow + RefreshMargin;
-        cachedAccessToken = accessToken;
-        cachedCookie = $"steamLoginSecure={steamId}%7C%7C{accessToken}";
+        var session = new CachedSession($"steamLoginSecure={steamId}%7C%7C{accessToken}", accessToken, expiresAt);
+        cachedSession = session;
 
-        logger.LogInformation("Refreshed the Steam market access token; valid until {ExpiresAt}.", cachedExpiresAt);
-        return cachedCookie;
+        logger.LogInformation("Refreshed the Steam market access token; valid until {ExpiresAt}.", expiresAt);
+        return session;
     }
+
+    private sealed record CachedSession(string Cookie, string AccessToken, DateTimeOffset ExpiresAt);
 
     private async Task StoreRefreshTokenAsync(string refreshToken, CancellationToken cancellationToken)
     {
