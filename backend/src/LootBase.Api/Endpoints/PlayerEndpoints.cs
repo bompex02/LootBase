@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Claims;
 using LootBase.Application.Abstractions.Inventory;
 using LootBase.Application.Players;
@@ -28,6 +29,7 @@ public static class PlayerEndpoints
         app.MapPost("/api/players/{steamId64}/inventory/refresh", async (
             string steamId64,
             ClaimsPrincipal principal,
+            HttpContext httpContext,
             IInventoryRefreshService refreshService,
             CancellationToken cancellationToken) =>
         {
@@ -46,10 +48,13 @@ public static class PlayerEndpoints
 
                 return Results.Ok(profile);
             }
-            catch (InvalidOperationException ex) when (ex.Message == Cs2SteamInventoryProvider.RateLimitMessage)
+            catch (SteamRateLimitedException ex)
             {
+                var retryAfterSeconds = (int)Math.Ceiling(ex.RetryAfter.TotalSeconds);
+                httpContext.Response.Headers.RetryAfter = retryAfterSeconds.ToString(CultureInfo.InvariantCulture);
+
                 return Results.Json(
-                    new { code = "steam_rate_limited", error = ex.Message },
+                    new { code = "steam_rate_limited", error = ex.Message, retryAfterSeconds },
                     statusCode: StatusCodes.Status429TooManyRequests);
             }
             catch (InvalidOperationException ex) when (ex.Message == Cs2SteamInventoryProvider.InventoryPrivateMessage)
