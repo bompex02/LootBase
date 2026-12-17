@@ -42,7 +42,10 @@ public sealed class Cs2SteamInventoryProvider(
         // The official Web API lives on api.steampowered.com with its own, far
         // more generous limit - steamcommunity.com is only the fallback
         var webApiInventory = await TryGetInventoryFromWebApiAsync(steamId64, cancellationToken);
-        if (webApiInventory is not null)
+        // An empty result might just be a private inventory - let
+        // steamcommunity.com decide, unless it is blocked right now: asking
+        // anyway would turn a clear answer into a rate-limit error
+        if (webApiInventory is { Count: > 0 } || (webApiInventory is not null && IsCommunityCoolingDown()))
         {
             return webApiInventory;
         }
@@ -55,9 +58,10 @@ public sealed class Cs2SteamInventoryProvider(
         return ToInventoryAssets(pages);
     }
 
-    // Null means "couldn't tell" (no token configured, Steam error, empty
-    // response) - the caller then asks steamcommunity.com instead, which also
-    // gives an unambiguous private-inventory signal
+    // Null means "couldn't tell" (no token configured, Steam error) - the
+    // caller then asks steamcommunity.com instead, which also gives an
+    // unambiguous private-inventory signal. A 429 is not swallowed: the
+    // fallback would only add another request to a Steam that is already busy
     private async Task<IReadOnlyCollection<InventoryAsset>?> TryGetInventoryFromWebApiAsync(
         string steamId64,
         CancellationToken cancellationToken)
@@ -75,8 +79,17 @@ public sealed class Cs2SteamInventoryProvider(
                 TimeSpan.Zero,
                 cancellationToken);
 
-            // An empty result might just be a private inventory - let steamcommunity.com decide
-            return pages.Any(page => page.Assets.Count > 0) ? ToInventoryAssets(pages) : null;
+            return ToInventoryAssets(pages);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.TooManyRequests)
+        {
+            throw new SteamRateLimitedException(DefaultCommunityCooldown);
+        }
+        catch (HttpRequestException ex)
+        {
+            // No stack trace: a private inventory (403) lands here on every refresh
+            logger.LogWarning("Steam Web API inventory request failed ({Reason}); falling back to steamcommunity.com.", ex.Message);
+            return null;
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
@@ -238,6 +251,14 @@ public sealed class Cs2SteamInventoryProvider(
                     int.TryParse(asset.Amount, out var amount) ? Math.Max(1, amount) : 1);
             })
             .ToList();
+    }
+
+    private static bool IsCommunityCoolingDown()
+    {
+        lock (CommunityCooldownLock)
+        {
+            return communityCooldownUntil > DateTimeOffset.UtcNow;
+        }
     }
 
     private static void ThrowIfCommunityCoolingDown()
