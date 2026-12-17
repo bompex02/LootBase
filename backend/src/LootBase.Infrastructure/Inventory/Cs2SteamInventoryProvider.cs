@@ -29,6 +29,10 @@ public sealed class Cs2SteamInventoryProvider(
     // tenants. Calling again while blocked only extends the block, so we
     // remember it and fail fast until it should have expired
     private static readonly TimeSpan DefaultCommunityCooldown = TimeSpan.FromMinutes(2);
+    // A bogus Retry-After (or a proxy's) must not lock everybody out for a day
+    private static readonly TimeSpan MaxCommunityCooldown = TimeSpan.FromMinutes(15);
+    // A real inventory is a handful of pages; this only stops runaway cursors
+    private const int MaxPages = 50;
     private static readonly TimeSpan DelayBetweenCommunityPages = TimeSpan.FromSeconds(2);
     private static readonly Lock CommunityCooldownLock = new();
     private static DateTimeOffset communityCooldownUntil = DateTimeOffset.MinValue;
@@ -81,9 +85,9 @@ public sealed class Cs2SteamInventoryProvider(
 
             return ToInventoryAssets(pages);
         }
-        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.TooManyRequests)
+        catch (SteamRateLimitedException)
         {
-            throw new SteamRateLimitedException(DefaultCommunityCooldown);
+            throw;
         }
         catch (HttpRequestException ex)
         {
@@ -121,6 +125,11 @@ public sealed class Cs2SteamInventoryProvider(
         using var response = await httpClient.GetAsync(
             $"https://api.steampowered.com/IEconService/GetInventoryItemsWithDescriptions/v1/?{query}",
             cancellationToken);
+        if (response.StatusCode == HttpStatusCode.TooManyRequests)
+        {
+            throw new SteamRateLimitedException(ParseRetryAfter(response.Headers.RetryAfter));
+        }
+
         response.EnsureSuccessStatusCode();
 
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
@@ -192,6 +201,7 @@ public sealed class Cs2SteamInventoryProvider(
     {
         var pages = new List<SteamInventoryPage>();
         string? startAssetId = null;
+        var seenCursors = new HashSet<string>();
 
         do
         {
@@ -204,8 +214,8 @@ public sealed class Cs2SteamInventoryProvider(
             pages.Add(page);
 
             var nextStartAssetId = page.MoreItems ? page.LastAssetId : null;
-            // Steam handing back the same cursor would otherwise loop (and hammer it) forever
-            if (nextStartAssetId is not null && nextStartAssetId == startAssetId)
+            // A cursor we already used (A->A or A->B->A) would otherwise loop, and hammer Steam, forever
+            if (nextStartAssetId is not null && (!seenCursors.Add(nextStartAssetId) || pages.Count >= MaxPages))
             {
                 throw new InvalidOperationException($"{InventoryRequestFailedMessage} Pagination did not advance.");
             }
@@ -273,11 +283,18 @@ public sealed class Cs2SteamInventoryProvider(
         }
     }
 
+    // Retry-After is either a delta or an HTTP date
+    private static TimeSpan ParseRetryAfter(RetryConditionHeaderValue? retryAfter)
+    {
+        var wait = retryAfter?.Delta ?? (retryAfter?.Date - DateTimeOffset.UtcNow);
+        return wait is { } value && value > TimeSpan.Zero
+            ? TimeSpan.FromTicks(Math.Min(value.Ticks, MaxCommunityCooldown.Ticks))
+            : DefaultCommunityCooldown;
+    }
+
     private static TimeSpan StartCommunityCooldown(RetryConditionHeaderValue? retryAfter)
     {
-        var cooldown = retryAfter?.Delta is { } delta && delta > TimeSpan.Zero
-            ? delta
-            : DefaultCommunityCooldown;
+        var cooldown = ParseRetryAfter(retryAfter);
 
         lock (CommunityCooldownLock)
         {
