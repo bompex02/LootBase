@@ -48,6 +48,27 @@ const extractErrorCode = (error: unknown): string | null => {
   return typeof code === 'string' ? code : null
 }
 
+const extractRetryAfterSeconds = (error: unknown): number | null => {
+  const data = error && typeof error === 'object' ? (error as { data?: unknown }).data : null
+  const seconds = data && typeof data === 'object'
+    ? (data as { retryAfterSeconds?: unknown }).retryAfterSeconds
+    : null
+  return typeof seconds === 'number' && seconds > 0 ? seconds : null
+}
+
+// Swaps the generic "one or two minutes" for the backend's actual cooldown, when it sent one
+const withRetryAfter = (message: ApiErrorMessage, seconds: number | null): ApiErrorMessage => {
+  if (!seconds) {
+    return message
+  }
+
+  const wait = seconds < 60 ? `${seconds} Sekunden` : `${Math.ceil(seconds / 60)} Minute(n)`
+  return {
+    ...message,
+    description: `Steam hat gerade zu viele Anfragen erhalten. Bitte warte etwa ${wait} und versuche es erneut.`
+  }
+}
+
 // Resolves an API error to a user-friendly message, or null if the error is a 404 (not found)
 export const resolveApiError = (error: unknown): ApiErrorMessage | null => {
   const statusCode = extractStatusCode(error)
@@ -57,6 +78,10 @@ export const resolveApiError = (error: unknown): ApiErrorMessage | null => {
   }
 
   const code = extractErrorCode(error)
+  if (code === 'steam_rate_limited') {
+    return withRetryAfter(KNOWN_ERROR_CODES.steam_rate_limited!, extractRetryAfterSeconds(error))
+  }
+
   if (code && KNOWN_ERROR_CODES[code]) {
     return KNOWN_ERROR_CODES[code]
   }
