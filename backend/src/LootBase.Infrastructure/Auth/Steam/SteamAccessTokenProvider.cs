@@ -3,6 +3,7 @@ using System.Text.Json;
 using LootBase.Infrastructure.Persistence;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -13,34 +14,50 @@ namespace LootBase.Infrastructure.Auth.Steam;
 // comes back to the DB (encrypted at rest via Data Protection). So nobody has
 // to hand-copy a Steam cookie again - unless the session gets revoked
 // entirely (password change, etc)
+//
+// DB access runs in its own scope/DbContext: callers (e.g. the inventory
+// refresh) share the request's scoped LootBaseDbContext, and a failed token
+// save must not leave tracked entities behind for their SaveChangesAsync
 public sealed class SteamAccessTokenProvider(
     HttpClient httpClient,
-    LootBaseDbContext dbContext,
+    IServiceScopeFactory scopeFactory,
     IOptions<SteamOptions> options,
     IDataProtectionProvider dataProtectionProvider,
     ILogger<SteamAccessTokenProvider> logger)
 {
     private static readonly TimeSpan RefreshMargin = TimeSpan.FromMinutes(10);
     private static readonly SemaphoreSlim RefreshLock = new(1, 1);
-    private static string? cachedCookie;
-    private static DateTimeOffset cachedExpiresAt = DateTimeOffset.MinValue;
+    // One immutable snapshot, swapped in a single write, so readers never see
+    // a cookie and token (or expiry) from different refreshes
+    private static volatile CachedSession? cachedSession;
 
     private readonly SteamOptions options = options.Value;
     private readonly IDataProtector refreshTokenProtector = dataProtectionProvider.CreateProtector("SteamMarketRefreshToken");
 
     public async Task<string?> GetMarketCookieAsync(CancellationToken cancellationToken)
     {
-        if (cachedCookie is not null && DateTimeOffset.UtcNow < cachedExpiresAt)
+        return (await GetSessionAsync(cancellationToken))?.Cookie;
+    }
+
+    // The same token also authenticates Steam Web API calls (access_token=...)
+    public async Task<string?> GetAccessTokenAsync(CancellationToken cancellationToken)
+    {
+        return (await GetSessionAsync(cancellationToken))?.AccessToken;
+    }
+
+    private async Task<CachedSession?> GetSessionAsync(CancellationToken cancellationToken)
+    {
+        if (cachedSession is { } session && DateTimeOffset.UtcNow < session.ExpiresAt)
         {
-            return cachedCookie;
+            return session;
         }
 
         await RefreshLock.WaitAsync(cancellationToken);
         try
         {
-            if (cachedCookie is not null && DateTimeOffset.UtcNow < cachedExpiresAt)
+            if (cachedSession is { } fresh && DateTimeOffset.UtcNow < fresh.ExpiresAt)
             {
-                return cachedCookie;
+                return fresh;
             }
 
             var refreshToken = await GetCurrentRefreshTokenAsync(cancellationToken);
@@ -59,6 +76,9 @@ public sealed class SteamAccessTokenProvider(
 
     private async Task<string?> GetCurrentRefreshTokenAsync(CancellationToken cancellationToken)
     {
+        await using var scope = scopeFactory.CreateAsyncScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<LootBaseDbContext>();
+
         var stored = await dbContext.SteamMarketCredentials
             .Where(credential => credential.Id == SteamMarketCredential.SingletonId)
             .Select(credential => credential.RefreshToken)
@@ -80,7 +100,7 @@ public sealed class SteamAccessTokenProvider(
         }
     }
 
-    private async Task<string?> RefreshAsync(string refreshToken, CancellationToken cancellationToken)
+    private async Task<CachedSession?> RefreshAsync(string refreshToken, CancellationToken cancellationToken)
     {
         var steamId = GetJwtClaim(refreshToken, "sub");
         if (steamId is null)
@@ -133,18 +153,24 @@ public sealed class SteamAccessTokenProvider(
         }
 
         var expiresAtUnix = GetJwtClaim(accessToken, "exp");
-        cachedExpiresAt = expiresAtUnix is not null && long.TryParse(expiresAtUnix, out var exp)
+        var expiresAt = expiresAtUnix is not null && long.TryParse(expiresAtUnix, out var exp)
             ? DateTimeOffset.FromUnixTimeSeconds(exp) - RefreshMargin
             : DateTimeOffset.UtcNow + RefreshMargin;
-        cachedCookie = $"steamLoginSecure={steamId}%7C%7C{accessToken}";
+        var session = new CachedSession($"steamLoginSecure={steamId}%7C%7C{accessToken}", accessToken, expiresAt);
+        cachedSession = session;
 
-        logger.LogInformation("Refreshed the Steam market access token; valid until {ExpiresAt}.", cachedExpiresAt);
-        return cachedCookie;
+        logger.LogInformation("Refreshed the Steam market access token; valid until {ExpiresAt}.", expiresAt);
+        return session;
     }
+
+    private sealed record CachedSession(string Cookie, string AccessToken, DateTimeOffset ExpiresAt);
 
     private async Task StoreRefreshTokenAsync(string refreshToken, CancellationToken cancellationToken)
     {
         var encryptedRefreshToken = refreshTokenProtector.Protect(refreshToken);
+
+        await using var scope = scopeFactory.CreateAsyncScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<LootBaseDbContext>();
 
         var existing = await dbContext.SteamMarketCredentials
             .FirstOrDefaultAsync(credential => credential.Id == SteamMarketCredential.SingletonId, cancellationToken);
