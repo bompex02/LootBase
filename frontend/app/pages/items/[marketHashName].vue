@@ -193,7 +193,10 @@ const predictionTooltip = computed(() => {
     return ''
   }
 
-  const confidence = Math.round(prediction.value.probability * 100)
+  // probability from the Api is always P(goesUp) - when the prediction is
+  // "falling", the confidence in THAT direction is the inverse
+  const directionProbability = prediction.value.goesUp ? prediction.value.probability : 1 - prediction.value.probability
+  const confidence = Math.round(directionProbability * 100)
   const direction = prediction.value.goesUp ? 'steigt' : 'fällt'
   return `7-Tage-Prognose: Preis ${direction} (${confidence}% Wahrscheinlichkeit)`
 })
