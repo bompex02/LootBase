@@ -1,4 +1,5 @@
 using LootBase.Application.Abstractions.Persistence;
+using LootBase.Application.Players;
 using LootBase.Domain.Users;
 using Microsoft.EntityFrameworkCore;
 
@@ -54,6 +55,88 @@ public sealed class EfUserRepository(LootBaseDbContext dbContext) : IUserReposit
             .Include(user => user.InventoryItems.Where(item => item.AppId == appId))
             .AsNoTracking()
             .ToListAsync(cancellationToken);
+    }
+
+    public async Task<PagedResult<InventoryItemDto>> GetInventoryItemsAsync(
+        string steamId64,
+        int appId,
+        InventoryItemsQuery query,
+        CancellationToken cancellationToken)
+    {
+        var items = dbContext.InventoryItems
+            .AsNoTracking()
+            .Where(item => item.User!.SteamId64 == steamId64 && item.AppId == appId);
+
+        if (!string.IsNullOrWhiteSpace(query.Q))
+        {
+            // ToLower+Contains instead of EF.Functions.ILike: works on Postgres and the InMemory dev DB
+            var q = query.Q.Trim().ToLower();
+            items = items.Where(item => item.DisplayName.ToLower().Contains(q) || item.MarketHashName.ToLower().Contains(q));
+        }
+
+        if (!string.IsNullOrWhiteSpace(query.Type))
+        {
+            items = items.Where(item => item.Type == query.Type);
+        }
+
+        if (!string.IsNullOrWhiteSpace(query.Exterior))
+        {
+            items = items.Where(item => item.Exterior == query.Exterior);
+        }
+
+        if (!string.IsNullOrWhiteSpace(query.Rarity))
+        {
+            items = items.Where(item => item.Rarity == query.Rarity);
+        }
+
+        // Display fields are identical per MarketHashName, so Max() just picks that value in SQL
+        var grouped = items
+            .GroupBy(item => new { item.MarketHashName, item.Currency })
+            .Select(group => new
+            {
+                group.Key.MarketHashName,
+                group.Key.Currency,
+                AssetId = group.Min(item => item.AssetId)!,
+                DisplayName = group.Max(item => item.DisplayName)!,
+                IconUrl = group.Max(item => item.IconUrl),
+                Type = group.Max(item => item.Type),
+                Exterior = group.Max(item => item.Exterior),
+                Rarity = group.Max(item => item.Rarity),
+                Quantity = group.Sum(item => item.Quantity),
+                TotalPrice = group.Sum(item => item.UnitPrice * item.Quantity) // TotalPrice is not a DB column
+            });
+
+        var totalCount = await grouped.CountAsync(cancellationToken);
+
+        var sorted = query.Sort switch
+        {
+            "value-asc" => grouped.OrderBy(item => item.TotalPrice),
+            "name-asc" => grouped.OrderBy(item => item.DisplayName),
+            "name-desc" => grouped.OrderByDescending(item => item.DisplayName),
+            _ => grouped.OrderByDescending(item => item.TotalPrice)
+        };
+
+        var page = await sorted
+            .ThenBy(item => item.MarketHashName) // tie-breaker so paging is stable
+            .Skip((query.Page - 1) * query.PageSize)
+            .Take(query.PageSize)
+            .ToListAsync(cancellationToken);
+
+        return new PagedResult<InventoryItemDto>(
+            page.Select(item => new InventoryItemDto(
+                    item.AssetId,
+                    item.MarketHashName,
+                    item.DisplayName,
+                    item.IconUrl,
+                    item.Type,
+                    item.Exterior,
+                    item.Rarity,
+                    item.Quantity,
+                    item.Quantity == 0 ? 0 : item.TotalPrice / item.Quantity,
+                    item.TotalPrice,
+                    item.Currency))
+                .ToList(),
+            totalCount);
     }
 
     public Task SaveChangesAsync(CancellationToken cancellationToken)
