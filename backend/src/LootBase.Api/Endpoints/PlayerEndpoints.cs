@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Security.Claims;
 using LootBase.Application.Abstractions.Inventory;
+using LootBase.Application.Abstractions.Persistence;
 using LootBase.Application.Players;
 using LootBase.Domain.Games;
 using LootBase.Infrastructure.Inventory;
@@ -23,6 +24,39 @@ public static class PlayerEndpoints
                 cancellationToken);
 
             return profile is null ? Results.NotFound() : Results.Ok(profile);
+        })
+        .WithTags("Players");
+
+        app.MapGet("/api/players/{steamId64}/items", async (
+            string steamId64,
+            IUserRepository users,
+            int? appId,
+            int? page,
+            int? pageSize,
+            string? sort,
+            string? q,
+            string? type,
+            string? exterior,
+            string? rarity,
+            CancellationToken cancellationToken) =>
+        {
+            // Clamp at the trust boundary: no page 0, no pageSize=1000000
+            var query = new InventoryItemsQuery(
+                Math.Max(1, page ?? 1),
+                Math.Clamp(pageSize ?? 24, 1, 100),
+                sort,
+                q,
+                type,
+                exterior,
+                rarity);
+
+            var result = await users.GetInventoryItemsAsync(
+                steamId64,
+                appId ?? SteamGames.CounterStrike2,
+                query,
+                cancellationToken);
+
+            return Results.Ok(result);
         })
         .WithTags("Players");
 
