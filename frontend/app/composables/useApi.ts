@@ -1,6 +1,6 @@
 export const useCurrentSteamId = () => useCookie<string | null>('lootbase.steamId64', { default: () => null })
 
-export const useApiFetch = <T>(path: string, options: { toastOnError?: boolean, [key: string]: unknown } = {}) => {
+export const useApiFetch = <T>(path: string | (() => string), options: { toastOnError?: boolean, [key: string]: unknown } = {}) => {
   const { toastOnError = true, ...fetchOptions } = options
   const headers = import.meta.server ? useRequestHeaders(['cookie']) : undefined
 

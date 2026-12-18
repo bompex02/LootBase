@@ -44,16 +44,21 @@
 
       <section class="space-y-3">
         <div>
-          <h2 class="text-lg font-semibold">Top 20 Items</h2>
+          <h2 class="text-lg font-semibold">Items</h2>
           <p class="mt-1 text-sm text-zinc-500">Letzte Aktualisierung: {{ formatDateTime(profile.lastInventoryRefreshAt) }}</p>
         </div>
-        <InventoryGrid :items="profile.topItems" />
+        <InventoryGrid :items="inventoryItems" />
+        <div v-if="totalItems > PAGE_SIZE" class="flex justify-center pt-2">
+          <UPagination v-model:page="page" :items-per-page="PAGE_SIZE" :total="totalItems" show-edges />
+        </div>
       </section>
     </template>
   </div>
 </template>
 
 <script setup lang="ts">
+import type { InventoryItem, PagedResult } from '~/types/api'
+
 const route = useRoute()
 const steamId64 = computed(() => String(route.params.steamId64))
 const currentSteamId = useCurrentSteamId()
@@ -66,6 +71,22 @@ const { data: profileResponse, error, refresh } = await useApiFetch<unknown>(
 
 const profile = computed(() => isPlayerProfile(profileResponse.value) ? profileResponse.value : null)
 
+const PAGE_SIZE = 24
+
+// Page lives in the URL (?page=2) so it survives reloads and can be shared
+const page = computed({
+  get: () => Math.max(1, Number(route.query.page) || 1),
+  set: (value: number) => { navigateTo({ query: { ...route.query, page: value > 1 ? value : undefined } }) }
+})
+
+const { data: itemsResponse, refresh: refreshItems } = await useApiFetch<PagedResult<InventoryItem>>(
+  () => `/api/players/${steamId64.value}/items`,
+  { query: computed(() => ({ page: page.value, pageSize: PAGE_SIZE })) }
+)
+
+const inventoryItems = computed(() => itemsResponse.value?.items ?? [])
+const totalItems = computed(() => itemsResponse.value?.totalCount ?? 0)
+
 const refreshInventory = async () => {
   refreshing.value = true
   try {
@@ -73,7 +94,7 @@ const refreshInventory = async () => {
       method: 'POST',
       credentials: 'include'
     })
-    await refresh()
+    await Promise.all([refresh(), refreshItems()])
   } catch (err) {
     notifyApiError(err)
   } finally {

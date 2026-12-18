@@ -23,6 +23,11 @@ export interface InventoryItem {
   currency: string
 }
 
+export interface PagedResult<T> {
+  items: T[]
+  totalCount: number
+}
+
 export interface ItemMetadata {
   marketHashName: string
   displayName: string
