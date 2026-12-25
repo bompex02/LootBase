@@ -14,45 +14,50 @@ public static class PredictionEndpoints
         AbsoluteExpirationRelativeToNow = TimeSpan.FromHours(24)
     };
 
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+
+    public sealed record PricePredictionDto(bool GoesUp, float Probability);
+
+    // Used by /api/items/details. Null when no model is deployed yet or the
+    // item lacks enough history - the item page then just hides the badge
+    public static async Task<PricePredictionDto?> GetPredictionAsync(
+        string marketHashName,
+        PriceTrendModelHolder modelHolder,
+        LootBaseDbContext db,
+        IDistributedCache cache,
+        CancellationToken cancellationToken)
+    {
+        if (modelHolder.Model is not { } model)
+        {
+            return null;
+        }
+
+        var cacheKey = $"prediction:{marketHashName}";
+        var cached = await cache.GetStringAsync(cacheKey, cancellationToken);
+        if (cached is not null)
+        {
+            return JsonSerializer.Deserialize<PricePredictionDto>(cached, JsonOptions);
+        }
+
+        var features = await PriceTrendDataset.GetLatestFeaturesAsync(db, marketHashName, cancellationToken);
+        if (features is null)
+        {
+            return null;
+        }
+
+        var prediction = model.Predict(features);
+        var dto = new PricePredictionDto(prediction.GoesUp, prediction.Probability);
+
+        // TTL-only cache, no date in the key: the entry simply falls out
+        // ~24h after it was written, so the next request (same day or
+        // next) recomputes - no cleanup job needed
+        await cache.SetStringAsync(cacheKey, JsonSerializer.Serialize(dto, JsonOptions), CacheOptions, cancellationToken);
+
+        return dto;
+    }
+
     public static IEndpointRouteBuilder MapPredictionEndpoints(this IEndpointRouteBuilder app)
     {
-        app.MapGet("/api/predictions/{*marketHashName}", async (
-            string marketHashName,
-            LootBaseDbContext db,
-            IDistributedCache cache,
-            PriceTrendModelHolder modelHolder,
-            CancellationToken cancellationToken) =>
-        {
-            if (modelHolder.Model is not { } model)
-            {
-                return Results.Problem("No trained price-trend model available.", statusCode: StatusCodes.Status503ServiceUnavailable);
-            }
-
-            var cacheKey = $"prediction:{marketHashName}";
-            var cached = await cache.GetStringAsync(cacheKey, cancellationToken);
-            if (cached is not null)
-            {
-                return Results.Content(cached, "application/json");
-            }
-
-            var features = await PriceTrendDataset.GetLatestFeaturesAsync(db, marketHashName, cancellationToken);
-            if (features is null)
-            {
-                return Results.NotFound();
-            }
-
-            var prediction = model.Predict(features);
-            var json = JsonSerializer.Serialize(new { goesUp = prediction.GoesUp, probability = prediction.Probability });
-
-            // TTL-only cache, no date in the key: the entry simply falls out
-            // ~24h after it was written, so the next request (same day or
-            // next) recomputes - no cleanup job needed
-            await cache.SetStringAsync(cacheKey, json, CacheOptions, cancellationToken);
-
-            return Results.Content(json, "application/json");
-        })
-        .WithTags("Predictions");
-
         // Meant for a weekly scheduler (GitHub Actions), same auth gate as
         // the pricing jobs - runs to completion within the request like
         // snapshot-all, and swaps the live in-memory model immediately so no

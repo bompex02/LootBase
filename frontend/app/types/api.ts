@@ -87,6 +87,12 @@ export interface PricePrediction {
   probability: number
 }
 
+export interface ItemDetails {
+  metadata?: ItemMetadata | null
+  pricing: PricingItem
+  prediction?: PricePrediction | null
+}
+
 export interface PricingPipelineStatus {
   totalItems: number
   coveredItems: number
