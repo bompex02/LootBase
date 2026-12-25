@@ -156,7 +156,7 @@
 </template>
 
 <script setup lang="ts">
-import type { InventoryItem, ItemMetadata, PricePrediction, PricingHistory, PricingHistoryPeriodKey, PricingItem } from '~/types/api'
+import type { InventoryItem, ItemDetails, PricingHistory, PricingHistoryPeriodKey } from '~/types/api'
 import type { PriceHistoryChartPoint } from '~/components/PriceHistoryChart.vue'
 
 const route = useRoute()
@@ -166,26 +166,20 @@ const selectedItem = useState<InventoryItem | null>('selected-inventory-item')
 const ownedItem = computed(() =>
   selectedItem.value?.marketHashName === marketHashName.value ? selectedItem.value : null)
 
-const { data: metadata } = await useApiFetch<ItemMetadata>(
-  `/api/items/${encodeURIComponent(marketHashName.value)}`,
-  { toastOnError: false }
-)
-
-const { data: pricing, pending, error: pricingError } = await useApiFetch<PricingItem>(
-  `/api/pricing/items/${encodeURIComponent(marketHashName.value)}`,
+// Metadata, price and prediction in one request; prediction is null when the
+// item lacks history or no model is deployed - the badge just stays hidden
+const { data: details, pending, error: pricingError } = await useApiFetch<ItemDetails>(
+  `/api/items/details/${encodeURIComponent(marketHashName.value)}`,
   { query: { currency: ownedItem.value?.currency ?? 'EUR' } }
 )
+const metadata = computed(() => details.value?.metadata)
+const pricing = computed(() => details.value?.pricing)
+const prediction = computed(() => details.value?.prediction)
 
-const { data: history, error: historyError } = await useApiFetch<PricingHistory>(
+// Heaviest call and below the fold: load it client-side without blocking the page
+const { data: history, error: historyError } = useApiFetch<PricingHistory>(
   `/api/pricing/history/${encodeURIComponent(marketHashName.value)}`,
-  { query: { currency: ownedItem.value?.currency ?? 'EUR' } }
-)
-
-// Not every item has enough history for a prediction yet (404) or the model
-// might not be deployed (503) - just hide the badge in that case, no toast
-const { data: prediction } = await useApiFetch<PricePrediction>(
-  `/api/predictions/${encodeURIComponent(marketHashName.value)}`,
-  { toastOnError: false }
+  { query: { currency: ownedItem.value?.currency ?? 'EUR' }, lazy: true, server: false }
 )
 
 const predictionTooltip = computed(() => {

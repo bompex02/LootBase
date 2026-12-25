@@ -88,7 +88,7 @@ using (var scope = app.Services.CreateScope())
         dbContext.Database.Migrate();
 
         // Trained and uploaded offline via the LootBase.PricePrediction CLI -
-        // no row yet (or no DB at all) just means /api/predictions 503s
+        // no row yet (or no DB at all) just means items get no prediction
         var artifact = await dbContext.PriceTrendModelArtifacts.FindAsync(1);
         if (artifact is not null)
         {
