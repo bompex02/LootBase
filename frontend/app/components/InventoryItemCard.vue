@@ -15,7 +15,12 @@
           <p class="mt-1 truncate text-xs text-zinc-500">{{ item.marketHashName }}</p>
         </div>
       </div>
-      <button type="button"
+      <!-- Skinport never prices below 0,01 €, so 0 means the last sync found no price -->
+      <span v-if="!item.unitPrice" class="shrink-0 rounded-md bg-zinc-800 px-2 py-1 text-xs font-medium text-zinc-400"
+        title="Aktuell kein Marktpreis verfügbar">
+        Kein Preis
+      </span>
+      <button v-else type="button"
         class="shrink-0 rounded-md bg-emerald-500/10 px-2 py-1 text-right text-xs font-semibold text-emerald-300 transition hover:bg-emerald-500/15 focus:outline-none focus:ring-2 focus:ring-emerald-400/50"
         :title="isTotalPriceVisible ? 'Stückpreis anzeigen' : 'Gesamtpreis anzeigen'"
         @click.stop="emit('toggle-price-mode', item)">
