@@ -111,6 +111,8 @@ public sealed class EfUserRepository(LootBaseDbContext dbContext) : IUserReposit
         var sorted = query.Sort switch
         {
             "value-asc" => grouped.OrderBy(item => item.TotalPrice),
+            "unitprice-desc" => grouped.OrderByDescending(item => item.Quantity == 0 ? 0 : item.TotalPrice / item.Quantity),
+            "quantity-desc" => grouped.OrderByDescending(item => item.Quantity),
             "name-asc" => grouped.OrderBy(item => item.DisplayName),
             "name-desc" => grouped.OrderByDescending(item => item.DisplayName),
             _ => grouped.OrderByDescending(item => item.TotalPrice)
@@ -137,6 +139,31 @@ public sealed class EfUserRepository(LootBaseDbContext dbContext) : IUserReposit
                     item.Currency))
                 .ToList(),
             totalCount);
+    }
+
+    public async Task<InventoryFilterOptions> GetInventoryFilterOptionsAsync(
+        string steamId64,
+        int appId,
+        CancellationToken cancellationToken)
+    {
+        var items = dbContext.InventoryItems
+            .AsNoTracking()
+            .Where(item => item.User!.SteamId64 == steamId64 && item.AppId == appId);
+
+        // Only values the player actually owns, so every option yields results
+        Task<List<string>> DistinctAsync(IQueryable<string?> values) => values
+            .Where(value => value != null && value != "")
+            .Select(value => value!)
+            .Distinct()
+            .OrderBy(value => value)
+            .ToListAsync(cancellationToken);
+
+        // Sequential: one DbContext can't run queries in parallel
+        var types = await DistinctAsync(items.Select(item => item.Type));
+        var exteriors = await DistinctAsync(items.Select(item => item.Exterior));
+        var rarities = await DistinctAsync(items.Select(item => item.Rarity));
+
+        return new InventoryFilterOptions(types, exteriors, rarities);
     }
 
     public Task SaveChangesAsync(CancellationToken cancellationToken)

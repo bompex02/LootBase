@@ -17,5 +17,10 @@ public interface IUserRepository
         InventoryItemsQuery query,
         CancellationToken cancellationToken);
 
+    Task<InventoryFilterOptions> GetInventoryFilterOptionsAsync(
+        string steamId64,
+        int appId,
+        CancellationToken cancellationToken);
+
     Task SaveChangesAsync(CancellationToken cancellationToken);
 }

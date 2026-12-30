@@ -1,4 +1,5 @@
 using System.Text.Json;
+using LootBase.Application.Abstractions.Pricing;
 using LootBase.Infrastructure.Auth.Steam;
 using LootBase.Infrastructure.Persistence;
 using LootBase.PricePrediction;
@@ -16,45 +17,92 @@ public static class PredictionEndpoints
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
-    public sealed record PricePredictionDto(bool GoesUp, float Probability);
-
-    // Used by /api/items/details. Null when no model is deployed yet or the
-    // item lacks enough history - the item page then just hides the badge
+    // Null when no model is deployed yet or the item lacks enough history -
+    // the UI then just hides the badge
     public static async Task<PricePredictionDto?> GetPredictionAsync(
         string marketHashName,
         PriceTrendModelHolder modelHolder,
         LootBaseDbContext db,
         IDistributedCache cache,
+        ILogger logger,
         CancellationToken cancellationToken)
     {
+        var predictions = await GetPredictionsAsync([marketHashName], modelHolder, db, cache, logger, cancellationToken);
+        return predictions.GetValueOrDefault(marketHashName);
+    }
+
+    // Items without a model or enough history are simply missing from the result.
+    // Predictions only enrich a response: if Redis or the model fail, the caller
+    // gets fewer predictions instead of a failed request.
+    public static async Task<Dictionary<string, PricePredictionDto>> GetPredictionsAsync(
+        IReadOnlyCollection<string> marketHashNames,
+        PriceTrendModelHolder modelHolder,
+        LootBaseDbContext db,
+        IDistributedCache cache,
+        ILogger logger,
+        CancellationToken cancellationToken)
+    {
+        var predictions = new Dictionary<string, PricePredictionDto>();
         if (modelHolder.Model is not { } model)
         {
-            return null;
+            return predictions;
         }
 
-        var cacheKey = $"prediction:{marketHashName}";
-        var cached = await cache.GetStringAsync(cacheKey, cancellationToken);
-        if (cached is not null)
+        try
         {
-            return JsonSerializer.Deserialize<PricePredictionDto>(cached, JsonOptions);
-        }
+            var names = marketHashNames.Distinct().ToList();
 
-        var features = await PriceTrendDataset.GetLatestFeaturesAsync(db, marketHashName, cancellationToken);
-        if (features is null)
+            // The cache is thread-safe, so lookups run concurrently (the DbContext below can't)
+            var cached = await Task.WhenAll(names.Select(name => cache.GetStringAsync(CacheKey(name), cancellationToken)));
+            var uncached = new List<string>();
+            for (var i = 0; i < names.Count; i++)
+            {
+                if (cached[i] is null)
+                {
+                    uncached.Add(names[i]);
+                }
+                else if (cached[i] != NoHistory)
+                {
+                    predictions[names[i]] = JsonSerializer.Deserialize<PricePredictionDto>(cached[i]!, JsonOptions)!;
+                }
+            }
+
+            if (uncached.Count == 0)
+            {
+                return predictions;
+            }
+
+            var features = (await PriceTrendDataset.GetLatestFeaturesAsync(db, uncached, cancellationToken)).ToList();
+            var results = model.Predict(features.Select(feature => feature.Value).ToList());
+
+            // TTL-only cache, no date in the key: the entry simply falls out
+            // ~24h after it was written, so the next request (same day or
+            // next) recomputes - no cleanup job needed
+            var writes = new List<Task>();
+            for (var i = 0; i < features.Count; i++)
+            {
+                var dto = new PricePredictionDto(results[i].GoesUp, results[i].Probability);
+                predictions[features[i].Key] = dto;
+                writes.Add(cache.SetStringAsync(CacheKey(features[i].Key), JsonSerializer.Serialize(dto, JsonOptions), CacheOptions, cancellationToken));
+            }
+
+            // Remember "not enough history" too, so those items skip the feature query until the entry expires
+            writes.AddRange(uncached
+                .Where(name => !predictions.ContainsKey(name))
+                .Select(name => cache.SetStringAsync(CacheKey(name), NoHistory, CacheOptions, cancellationToken)));
+            await Task.WhenAll(writes);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return null;
+            logger.LogWarning(ex, "Price-trend predictions unavailable, returning results without them.");
         }
 
-        var prediction = model.Predict(features);
-        var dto = new PricePredictionDto(prediction.GoesUp, prediction.Probability);
-
-        // TTL-only cache, no date in the key: the entry simply falls out
-        // ~24h after it was written, so the next request (same day or
-        // next) recomputes - no cleanup job needed
-        await cache.SetStringAsync(cacheKey, JsonSerializer.Serialize(dto, JsonOptions), CacheOptions, cancellationToken);
-
-        return dto;
+        return predictions;
     }
+
+    private const string NoHistory = "none";
+
+    private static string CacheKey(string marketHashName) => $"prediction:{marketHashName}";
 
     public static IEndpointRouteBuilder MapPredictionEndpoints(this IEndpointRouteBuilder app)
     {

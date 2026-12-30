@@ -34,29 +34,44 @@ public sealed class PriceTrendDataset
     /// <summary>Builds today's feature row for a single item, for a live prediction. Null if there isn't enough history yet.</summary>
     public static async Task<TrainingSample?> GetLatestFeaturesAsync(LootBaseDbContext db, string marketHashName, CancellationToken cancellationToken = default)
     {
-        var lastFour = await db.ItemPriceSnapshots
+        var features = await GetLatestFeaturesAsync(db, [marketHashName], cancellationToken);
+        return features.GetValueOrDefault(marketHashName);
+    }
+
+    /// <summary>Same as the single-item overload, in one query. Items without enough history are left out.</summary>
+    public static async Task<Dictionary<string, TrainingSample>> GetLatestFeaturesAsync(LootBaseDbContext db, IReadOnlyCollection<string> marketHashNames, CancellationToken cancellationToken = default)
+    {
+        var latest = await db.ItemPriceSnapshots
             .AsNoTracking()
-            .Where(s => s.MarketHashName == marketHashName && s.Source == "skinport" && s.Price != null)
-            .OrderByDescending(s => s.CapturedDate)
-            .Take(4)
-            .Select(s => new { Price = s.Price!.Value, s.Quantity })
+            .Where(s => marketHashNames.Contains(s.MarketHashName) && s.Source == "skinport" && s.Price != null)
+            .GroupBy(s => s.MarketHashName)
+            .Select(group => new
+            {
+                MarketHashName = group.Key,
+                LastFour = group
+                    .OrderByDescending(s => s.CapturedDate)
+                    .Take(4)
+                    .Select(s => new { Price = s.Price!.Value, s.Quantity })
+                    .ToList()
+            })
             .ToListAsync(cancellationToken);
 
         // Same "need 3 days of lag history" requirement as training
-        if (lastFour.Count < 4)
-        {
-            return null;
-        }
-
-        return new TrainingSample
-        {
-            Price = (float)lastFour[0].Price,
-            Return1 = Return(lastFour[0].Price, lastFour[1].Price),
-            Return3 = Return(lastFour[0].Price, lastFour[3].Price),
-            Quantity = lastFour[0].Quantity,
-            Volatility = Volatility(lastFour.Select(x => x.Price).ToList()),
-            QuantityTrend = Return(lastFour[0].Quantity, lastFour[3].Quantity)
-        };
+        return latest
+            .Where(item => item.LastFour.Count == 4)
+            .ToDictionary(item => item.MarketHashName, item =>
+            {
+                var lastFour = item.LastFour;
+                return new TrainingSample
+                {
+                    Price = (float)lastFour[0].Price,
+                    Return1 = Return(lastFour[0].Price, lastFour[1].Price),
+                    Return3 = Return(lastFour[0].Price, lastFour[3].Price),
+                    Quantity = lastFour[0].Quantity,
+                    Volatility = Volatility(lastFour.Select(x => x.Price).ToList()),
+                    QuantityTrend = Return(lastFour[0].Quantity, lastFour[3].Quantity)
+                };
+            });
     }
 
     public static async Task<PriceTrendDataset> LoadAsync(LootBaseDbContext db, int horizonDays, CancellationToken cancellationToken = default)

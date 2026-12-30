@@ -18,6 +18,7 @@ public static class ItemsEndpoints
             LootBaseDbContext db,
             IDistributedCache cache,
             PriceTrendModelHolder modelHolder,
+            ILoggerFactory loggerFactory,
             CancellationToken cancellationToken) =>
         {
             // Sequential on purpose: the repositories share one scoped DbContext
@@ -28,7 +29,8 @@ public static class ItemsEndpoints
             }
 
             var metadata = await itemCatalog.GetMetadataAsync(marketHashName, cancellationToken);
-            var prediction = await PredictionEndpoints.GetPredictionAsync(marketHashName, modelHolder, db, cache, cancellationToken);
+            var prediction = await PredictionEndpoints.GetPredictionAsync(
+                marketHashName, modelHolder, db, cache, loggerFactory.CreateLogger("Predictions"), cancellationToken);
 
             return Results.Ok(new { metadata, pricing, prediction });
         })
