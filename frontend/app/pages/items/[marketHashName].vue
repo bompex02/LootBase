@@ -106,19 +106,7 @@
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div class="flex items-center gap-2">
             <h2 class="text-lg font-semibold">Preisverlauf</h2>
-            <UTooltip v-if="prediction" :text="predictionTooltip">
-              <span
-                class="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium"
-                :class="prediction.goesUp ? 'bg-emerald-500/10 text-emerald-400' : 'bg-red-500/10 text-red-400'"
-              >
-                <UIcon
-                  :name="prediction.goesUp ? 'i-lucide-trending-up' : 'i-lucide-trending-down'"
-                  class="size-4"
-                  :class="prediction.goesUp ? 'predict-drift-up' : 'predict-drift-down'"
-                />
-                {{ prediction.goesUp ? 'Steigend' : 'Fallend' }}
-              </span>
-            </UTooltip>
+            <PredictionTrend v-if="prediction" :prediction="prediction" label />
           </div>
           <div class="flex gap-1 rounded-md border border-zinc-800 bg-[#101821] p-1">
             <button
@@ -182,18 +170,6 @@ const { data: history, error: historyError } = useApiFetch<PricingHistory>(
   { query: { currency: ownedItem.value?.currency ?? 'EUR' }, lazy: true, server: false }
 )
 
-const predictionTooltip = computed(() => {
-  if (!prediction.value) {
-    return ''
-  }
-
-  // probability from the Api is always P(goesUp) - when the prediction is
-  // "falling", the confidence in THAT direction is the inverse
-  const directionProbability = prediction.value.goesUp ? prediction.value.probability : 1 - prediction.value.probability
-  const confidence = Math.round(directionProbability * 100)
-  const direction = prediction.value.goesUp ? 'steigt' : 'fällt'
-  return `7-Tage-Prognose: Preis ${direction} (${confidence}% Wahrscheinlichkeit)`
-})
 
 // Chart x-axis order: further back in time (left) to most recent (right)
 const PERIODS_BY_DURATION: Record<PricingHistoryPeriodKey, PricingHistoryPeriodKey[]> = {
@@ -280,15 +256,3 @@ const displayItem = computed(() => {
 const rarityColor = computed(() => getRarityColor(displayItem.value?.rarity))
 </script>
 
-<style scoped>
-@keyframes predict-drift-up {
-  0%, 100% { transform: translateY(0); opacity: 1; }
-  50% { transform: translateY(-3px); opacity: 0.6; }
-}
-@keyframes predict-drift-down {
-  0%, 100% { transform: translateY(0); opacity: 1; }
-  50% { transform: translateY(3px); opacity: 0.6; }
-}
-.predict-drift-up { animation: predict-drift-up 1.4s ease-in-out infinite; }
-.predict-drift-down { animation: predict-drift-down 1.4s ease-in-out infinite; }
-</style>

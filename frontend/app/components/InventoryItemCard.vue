@@ -1,5 +1,5 @@
 <template>
-  <article class="cursor-pointer rounded-md border border-zinc-800 bg-[#101821] p-4 transition hover:border-zinc-700"
+  <article class="min-w-0 cursor-pointer rounded-md border border-zinc-800 bg-[#101821] p-4 transition hover:border-zinc-700"
     role="button" tabindex="0" @click="emit('select', item)" @keydown.enter="emit('select', item)">
     <div class="flex items-start justify-between gap-4">
       <div class="flex min-w-0 items-center gap-3">
@@ -8,7 +8,10 @@
           <UIcon v-else name="i-lucide-image-off" class="size-6 text-zinc-600" />
         </span>
         <div class="min-w-0">
-          <h3 class="truncate text-sm font-semibold">{{ item.displayName }}</h3>
+          <div class="flex items-center gap-1.5">
+            <h3 class="min-w-0 truncate text-sm font-semibold">{{ item.displayName }}</h3>
+            <PredictionTrend v-if="item.prediction" :prediction="item.prediction" />
+          </div>
           <p class="mt-1 truncate text-xs text-zinc-500">{{ item.marketHashName }}</p>
         </div>
       </div>

@@ -21,6 +21,7 @@ export interface InventoryItem {
   unitPrice: number
   totalPrice: number
   currency: string
+  prediction?: PricePrediction | null
 }
 
 export interface PagedResult<T> {
@@ -45,6 +46,12 @@ export interface PlayerProfile {
   currency: string
   itemCount: number
   lastInventoryRefreshAt?: string | null
+}
+
+export interface InventoryFilterOptions {
+  types: string[]
+  exteriors: string[]
+  rarities: string[]
 }
 
 export interface PricingItem {
