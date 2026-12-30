@@ -67,7 +67,7 @@ public sealed class PricingProvider(
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .Select(name => catalog.Items.TryGetValue(name, out var entry) ? entry : null)
             .Where(entry => entry is not null)
-            .Select(entry => ToCatalogItemDto(entry!, currency, entry!.Last24Hours, catalog.FetchedAt))
+            .Select(entry => ToCatalogItemDto(entry!, currency, catalog.FetchedAt))
             .ToList();
     }
 
@@ -87,7 +87,7 @@ public sealed class PricingProvider(
             return null;
         }
 
-        var item = ToCatalogItemDto(entry, currency, entry.Last24Hours, catalog.FetchedAt);
+        var item = ToCatalogItemDto(entry, currency, catalog.FetchedAt);
 
         await snapshotStore.RecordDailySnapshotAsync(
             item.MarketHashName, item.Currency,
@@ -324,9 +324,13 @@ public sealed class PricingProvider(
     private static PricingCatalogItemDto ToCatalogItemDto(
         SkinportHistoryItemDto entry,
         string currency,
-        SkinportPeriodStatsDto? window,
         DateTimeOffset retrievedAt)
     {
+        // The 24h window has no price when nothing sold today (common for cheap or
+        // low-volume items) - fall back to the most recent window that has one
+        var window = new[] { entry.Last24Hours, entry.Last7Days, entry.Last30Days, entry.Last90Days }
+            .FirstOrDefault(stats => stats?.Price is not null);
+
         return new PricingCatalogItemDto(
             entry.MarketHashName,
             string.IsNullOrWhiteSpace(entry.Currency) ? currency : entry.Currency,

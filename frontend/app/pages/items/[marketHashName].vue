@@ -52,12 +52,18 @@
 
           <div v-if="ownedItem" class="shrink-0 rounded-md bg-emerald-500/10 px-4 py-3 text-right">
             <p class="text-xs font-medium uppercase text-emerald-200/70">Dein Bestand</p>
-            <p class="mt-1 text-xl font-semibold text-emerald-300">
-              {{ formatCurrency(ownedItem.totalPrice, ownedItem.currency) }}
-            </p>
-            <p class="mt-1 text-xs text-emerald-200/70">
-              {{ ownedItem.quantity }}x &middot; {{ formatCurrency(ownedItem.unitPrice, ownedItem.currency) }} / Stück
-            </p>
+            <template v-if="ownedUnitPrice">
+              <p class="mt-1 text-xl font-semibold text-emerald-300">
+                {{ formatCurrency(ownedUnitPrice * ownedItem.quantity, ownedItem.currency) }}
+              </p>
+              <p class="mt-1 text-xs text-emerald-200/70">
+                {{ ownedItem.quantity }}x &middot; {{ formatCurrency(ownedUnitPrice, ownedItem.currency) }} / Stück
+              </p>
+            </template>
+            <template v-else>
+              <p class="mt-1 text-xl font-semibold text-zinc-400">Kein Preis</p>
+              <p class="mt-1 text-xs text-emerald-200/70">{{ ownedItem.quantity }}x &middot; aktuell kein Marktpreis</p>
+            </template>
           </div>
         </div>
       </section>
@@ -163,6 +169,9 @@ const { data: details, pending, error: pricingError } = await useApiFetch<ItemDe
 const metadata = computed(() => details.value?.metadata)
 const pricing = computed(() => details.value?.pricing)
 const prediction = computed(() => details.value?.prediction)
+
+// The inventory price is from the last sync; when that found none (0), use the live price
+const ownedUnitPrice = computed(() => ownedItem.value?.unitPrice || pricing.value?.price || null)
 
 // Heaviest call and below the fold: load it client-side without blocking the page
 const { data: history, error: historyError } = useApiFetch<PricingHistory>(
