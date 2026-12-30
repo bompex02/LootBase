@@ -48,6 +48,12 @@ export interface PlayerProfile {
   lastInventoryRefreshAt?: string | null
 }
 
+export interface InventoryFilterOptions {
+  types: string[]
+  exteriors: string[]
+  rarities: string[]
+}
+
 export interface PricingItem {
   marketHashName: string
   currency: string
