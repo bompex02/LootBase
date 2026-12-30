@@ -60,6 +60,17 @@ public static class PlayerEndpoints
         })
         .WithTags("Players");
 
+        app.MapGet("/api/players/{steamId64}/items/filters", async (
+            string steamId64,
+            IUserRepository users,
+            int? appId,
+            CancellationToken cancellationToken) =>
+            Results.Ok(await users.GetInventoryFilterOptionsAsync(
+                steamId64,
+                appId ?? SteamGames.CounterStrike2,
+                cancellationToken)))
+        .WithTags("Players");
+
         app.MapPost("/api/players/{steamId64}/inventory/refresh", async (
             string steamId64,
             ClaimsPrincipal principal,
