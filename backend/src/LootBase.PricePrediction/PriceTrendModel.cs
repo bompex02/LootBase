@@ -69,15 +69,19 @@ public sealed class PriceTrendModel
     }
 
     /// <summary>Predicts whether the price will rise, using today's (or the latest known) features.</summary>
-    public TrendPrediction Predict(TrainingSample todayFeatures)
+    public TrendPrediction Predict(TrainingSample todayFeatures) => Predict([todayFeatures])[0];
+
+    /// <summary>Same as <see cref="Predict(TrainingSample)"/>, sharing one prediction engine for the whole batch.</summary>
+    public IReadOnlyList<TrendPrediction> Predict(IReadOnlyList<TrainingSample> samples)
     {
         if (trained is null)
         {
             throw new InvalidOperationException("Call Train or Load before Predict.");
         }
 
+        // Engines aren't thread-safe, so one per call rather than one per model
         using var engine = ml.Model.CreatePredictionEngine<TrainingSample, TrendPrediction>(trained);
-        return engine.Predict(todayFeatures);
+        return samples.Select(engine.Predict).ToList();
     }
 
     public BinaryClassificationMetrics Evaluate(IReadOnlyList<TrainingSample> testSamples)
