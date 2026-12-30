@@ -78,6 +78,5 @@ export const isPlayerProfile = (value: unknown): value is import('~/types/api').
     typeof candidate.personaName === 'string' &&
     typeof candidate.inventoryValue === 'number' &&
     typeof candidate.currency === 'string' &&
-    typeof candidate.itemCount === 'number' &&
-    Array.isArray(candidate.topItems)
+    typeof candidate.itemCount === 'number'
 }

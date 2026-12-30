@@ -45,7 +45,6 @@ export interface PlayerProfile {
   currency: string
   itemCount: number
   lastInventoryRefreshAt?: string | null
-  topItems: InventoryItem[]
 }
 
 export interface PricingItem {

@@ -7,5 +7,4 @@ public sealed record PlayerProfileDto(
     decimal InventoryValue,
     string Currency,
     int ItemCount,
-    DateTimeOffset? LastInventoryRefreshAt,
-    IReadOnlyList<InventoryItemDto> TopItems);
+    DateTimeOffset? LastInventoryRefreshAt);
