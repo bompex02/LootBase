@@ -21,6 +21,7 @@ export interface InventoryItem {
   unitPrice: number
   totalPrice: number
   currency: string
+  prediction?: PricePrediction | null
 }
 
 export interface PagedResult<T> {
