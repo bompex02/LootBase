@@ -1,3 +1,5 @@
+using LootBase.Application.Abstractions.Pricing;
+
 namespace LootBase.Application.Players;
 
 public sealed record InventoryItemDto(
@@ -11,4 +13,5 @@ public sealed record InventoryItemDto(
     int Quantity,
     decimal UnitPrice,
     decimal TotalPrice,
-    string Currency);
+    string Currency,
+    PricePredictionDto? Prediction = null);

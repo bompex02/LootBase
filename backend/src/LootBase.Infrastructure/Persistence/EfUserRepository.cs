@@ -111,6 +111,8 @@ public sealed class EfUserRepository(LootBaseDbContext dbContext) : IUserReposit
         var sorted = query.Sort switch
         {
             "value-asc" => grouped.OrderBy(item => item.TotalPrice),
+            "unitprice-desc" => grouped.OrderByDescending(item => item.Quantity == 0 ? 0 : item.TotalPrice / item.Quantity),
+            "quantity-desc" => grouped.OrderByDescending(item => item.Quantity),
             "name-asc" => grouped.OrderBy(item => item.DisplayName),
             "name-desc" => grouped.OrderByDescending(item => item.DisplayName),
             _ => grouped.OrderByDescending(item => item.TotalPrice)
