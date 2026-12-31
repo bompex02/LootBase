@@ -76,7 +76,6 @@ public static class ServiceCollectionExtensions
         services.AddHttpClient<ISteamProfileClient, SteamProfileClient>();
         services.AddHttpClient<IInventoryProvider, Cs2SteamInventoryProvider>();
         services.AddHttpClient<SteamAccessTokenProvider>();
-        services.AddHttpClient<ISteamMarketHistoryClient, SteamMarketHistoryClient>();
         services.AddScoped<ItemPriceSnapshotStore>();
         services.AddHttpClient<IPricingCatalog, PricingProvider>()
             .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler

@@ -15,6 +15,7 @@ public sealed class ItemPriceSnapshot
 
     public int Quantity { get; set; }
 
-    // "skinport" (from live lookups) or "steam" (backfilled)
+    // "skinport" (daily snapshot), "skinport_period" (seeded anchor) or
+    // "steam" / "steam_no_data" (left over from the retired Steam backfill)
     public string Source { get; set; } = "skinport";
 }

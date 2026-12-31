@@ -19,8 +19,6 @@ public sealed class PricingProvider(
     private static readonly ConcurrentDictionary<string, CatalogSnapshot> MemoryCache = new(StringComparer.OrdinalIgnoreCase);
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> Locks = new(StringComparer.OrdinalIgnoreCase);
 
-    private static readonly Lock BulkBackfillStatusLock = new();
-    private static BulkBackfillStatusDto bulkBackfillStatus = BulkBackfillStatusDto.Idle;
 
     public async Task<PriceQuote?> GetPriceAsync(
         string marketHashName,
@@ -120,8 +118,6 @@ public sealed class PricingProvider(
                 cancellationToken);
         }
 
-        await snapshotStore.EnsureBackfilledFromSteamAsync(marketHashName, currency, cancellationToken);
-
         if (periods is not null)
         {
             await snapshotStore.SeedFromSkinportPeriodsAsync(marketHashName, currency, periods, cancellationToken);
@@ -136,9 +132,6 @@ public sealed class PricingProvider(
 
         return new PricingHistoryDto(marketHashName, currency, periods ?? [], dailyPoints);
     }
-
-    public Task<int?> BackfillFromSteamAsync(string marketHashName, CancellationToken cancellationToken) =>
-        snapshotStore.BackfillFromSteamAsync(marketHashName, cancellationToken);
 
     public async Task<int> SnapshotAllAsync(string currency, CancellationToken cancellationToken)
     {
@@ -163,162 +156,14 @@ public sealed class PricingProvider(
         return written;
     }
 
-    public async Task<BackfillBatchResultDto> BackfillNextBatchFromSteamAsync(
-        string currency,
-        int batchSize,
-        CancellationToken cancellationToken)
-    {
-        var catalog = await GetCatalogAsync(currency, cancellationToken);
-        if (catalog is null)
-        {
-            logger.LogWarning("Backfill-batch aborted: Skinport catalog unavailable.");
-            return new BackfillBatchResultDto(Processed: 0, Imported: 0, Remaining: 0);
-        }
-
-        var allNames = catalog.Items.Keys.ToList();
-        var batch = await snapshotStore.GetNextUncoveredItemsAsync(currency, allNames, batchSize, cancellationToken);
-
-        var imported = 0;
-        foreach (var name in batch)
-        {
-            var result = await snapshotStore.BulkBackfillItemAsync(name, currency, cancellationToken);
-            imported += result.Imported;
-        }
-
-        var remaining = batch.Count < batchSize
-            ? 0
-            : (await snapshotStore.GetNextUncoveredItemsAsync(currency, allNames, allNames.Count, cancellationToken)).Count;
-
-        logger.LogInformation(
-            "Backfill-batch processed {Processed} items, imported {Imported} rows, {Remaining} items left for {Currency}.",
-            batch.Count, imported, remaining, currency);
-
-        return new BackfillBatchResultDto(Processed: batch.Count, Imported: imported, Remaining: remaining);
-    }
-
     public async Task<PricingPipelineStatusDto> GetPipelineStatusAsync(string currency, CancellationToken cancellationToken)
     {
         var catalog = await GetCatalogAsync(currency, cancellationToken);
-        var allNames = catalog?.Items.Keys.ToList() ?? [];
-
-        var remaining = allNames.Count == 0
-            ? []
-            : await snapshotStore.GetNextUncoveredItemsAsync(currency, allNames, allNames.Count, cancellationToken);
-
         var lastSnapshotDate = await snapshotStore.GetLastDailySnapshotDateAsync(currency, cancellationToken);
 
         return new PricingPipelineStatusDto(
-            TotalItems: allNames.Count,
-            CoveredItems: allNames.Count - remaining.Count,
-            RemainingItems: remaining.Count,
+            TotalItems: catalog?.Items.Count ?? 0,
             LastDailySnapshotDate: lastSnapshotDate);
-    }
-
-    public async Task BackfillAllFromSteamAsync(string currency, CancellationToken cancellationToken)
-    {
-        var catalog = await GetCatalogAsync(currency, cancellationToken);
-        if (catalog is null)
-        {
-            logger.LogWarning("Bulk Steam backfill aborted: Skinport catalog unavailable.");
-            SetBulkBackfillStatus(status => status with
-            {
-                IsRunning = false,
-                Currency = currency,
-                FinishedAt = DateTimeOffset.UtcNow,
-                LastError = "Skinport catalog unavailable."
-            });
-            return;
-        }
-
-        var names = catalog.Items.Keys.ToList();
-        logger.LogInformation("Bulk Steam backfill starting for {Count} items ({Currency}).", names.Count, currency);
-
-        SetBulkBackfillStatus(status => status with { Currency = currency, TotalItems = names.Count });
-
-        var processed = 0;
-        var imported = 0;
-        var alreadyCovered = 0;
-        try
-        {
-            foreach (var name in names)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-
-                var result = await snapshotStore.BulkBackfillItemAsync(name, currency, cancellationToken);
-                imported += result.Imported;
-                if (result.AlreadyCovered)
-                {
-                    alreadyCovered++;
-                }
-                processed++;
-
-                SetBulkBackfillStatus(status => status with
-                {
-                    Processed = processed,
-                    Imported = imported,
-                    AlreadyCovered = alreadyCovered
-                });
-
-                if (processed % 50 == 0 || processed == names.Count)
-                {
-                    logger.LogInformation(
-                        "Bulk Steam backfill progress: {Processed}/{Total} items checked ({AlreadyCovered} already covered), {Imported} rows imported so far.",
-                        processed, names.Count, alreadyCovered, imported);
-                }
-            }
-
-            logger.LogInformation(
-                "Bulk Steam backfill finished: {Processed} items checked ({AlreadyCovered} already covered), {Imported} rows imported.",
-                processed, alreadyCovered, imported);
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "Bulk Steam backfill crashed after {Processed}/{Total} items.", processed, names.Count);
-            SetBulkBackfillStatus(status => status with { LastError = ex.Message });
-        }
-        finally
-        {
-            SetBulkBackfillStatus(status => status with { IsRunning = false, FinishedAt = DateTimeOffset.UtcNow });
-        }
-    }
-
-    public bool TryStartBulkBackfill()
-    {
-        lock (BulkBackfillStatusLock)
-        {
-            if (bulkBackfillStatus.IsRunning)
-            {
-                return false;
-            }
-
-            bulkBackfillStatus = new BulkBackfillStatusDto(
-                IsRunning: true,
-                Currency: null,
-                TotalItems: 0,
-                Processed: 0,
-                AlreadyCovered: 0,
-                Imported: 0,
-                StartedAt: DateTimeOffset.UtcNow,
-                FinishedAt: null,
-                LastError: null);
-            return true;
-        }
-    }
-
-    public BulkBackfillStatusDto GetBulkBackfillStatus()
-    {
-        lock (BulkBackfillStatusLock)
-        {
-            return bulkBackfillStatus;
-        }
-    }
-
-    private static void SetBulkBackfillStatus(Func<BulkBackfillStatusDto, BulkBackfillStatusDto> update)
-    {
-        lock (BulkBackfillStatusLock)
-        {
-            bulkBackfillStatus = update(bulkBackfillStatus);
-        }
     }
 
     private static PricingCatalogItemDto ToCatalogItemDto(
