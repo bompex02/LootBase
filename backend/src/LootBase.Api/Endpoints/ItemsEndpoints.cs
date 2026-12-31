@@ -1,7 +1,7 @@
 using LootBase.Application.Abstractions.Persistence;
 using LootBase.Application.Abstractions.Pricing;
 using LootBase.Infrastructure.Persistence;
-using Microsoft.Extensions.Caching.Distributed;
+using Microsoft.Extensions.Caching.Memory;
 
 namespace LootBase.Api.Endpoints;
 
@@ -16,7 +16,7 @@ public static class ItemsEndpoints
             IItemCatalogRepository itemCatalog,
             IPricingCatalog pricingCatalog,
             LootBaseDbContext db,
-            IDistributedCache cache,
+            IMemoryCache cache,
             PriceTrendModelHolder modelHolder,
             ILoggerFactory loggerFactory,
             CancellationToken cancellationToken) =>

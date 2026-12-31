@@ -57,15 +57,18 @@ public static class ServiceCollectionExtensions
         }
         else
         {
+            // One connection for cache, Data Protection and locks - the cache
+            // would otherwise open its own, doubling the handshake commands
+            // every cold start sends to Upstash
+            var redisConnection = ConnectionMultiplexer.Connect(redisConnectionString);
+            services.AddSingleton<IConnectionMultiplexer>(redisConnection);
             services.AddStackExchangeRedisCache(options =>
             {
-                options.Configuration = redisConnectionString;
+                options.ConnectionMultiplexerFactory = () => Task.FromResult<IConnectionMultiplexer>(redisConnection);
                 options.InstanceName = "lootbase:";
             });
 
             // Keep cookie encryption keys in Redis, not local disk, so logins survive a redeploy
-            var redisConnection = ConnectionMultiplexer.Connect(redisConnectionString);
-            services.AddSingleton<IConnectionMultiplexer>(redisConnection);
             services.AddDataProtection()
                 .SetApplicationName("LootBase")
                 .PersistKeysToStackExchangeRedis(redisConnection, "LootBase-DataProtection-Keys");

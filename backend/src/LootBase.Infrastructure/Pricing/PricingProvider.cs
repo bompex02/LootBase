@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.IO.Compression;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using LootBase.Application.Abstractions.Pricing;
@@ -326,10 +327,9 @@ public sealed class PricingProvider(
 
         try
         {
-            var cachedJson = JsonSerializer.Serialize(snapshot, JsonOptions);
-            await distributedCache.SetStringAsync(
+            await distributedCache.SetAsync(
                 cacheKey,
-                cachedJson,
+                Compress(snapshot),
                 new DistributedCacheEntryOptions { AbsoluteExpirationRelativeToNow = CacheDuration },
                 cancellationToken);
         }
@@ -345,10 +345,8 @@ public sealed class PricingProvider(
     {
         try
         {
-            var cachedJson = await distributedCache.GetStringAsync(cacheKey, cancellationToken);
-            return string.IsNullOrWhiteSpace(cachedJson)
-                ? null
-                : JsonSerializer.Deserialize<CatalogSnapshot>(cachedJson, JsonOptions);
+            var compressed = await distributedCache.GetAsync(cacheKey, cancellationToken);
+            return compressed is null ? null : Decompress(compressed);
         }
         catch (Exception ex)
         {
@@ -357,9 +355,29 @@ public sealed class PricingProvider(
         }
     }
 
+    // v2: gzip-compressed. Uncompressed, the ~37k-item catalog is ~17 MB -
+    // over Upstash's 10 MB request limit, and every cold start (Render free
+    // sleeps after 15 min) pulled it once, eating the 10 GB/month bandwidth.
+    // Compressed it's ~1.5 MB
     private static string GetCacheKey(string currency)
     {
-        return $"pricing:skinport:history:730:{currency}:v1";
+        return $"pricing:skinport:history:730:{currency}:v2";
+    }
+
+    private static byte[] Compress(CatalogSnapshot snapshot)
+    {
+        using var buffer = new MemoryStream();
+        using (var gzip = new GZipStream(buffer, CompressionLevel.Optimal))
+        {
+            JsonSerializer.Serialize(gzip, snapshot, JsonOptions);
+        }
+        return buffer.ToArray();
+    }
+
+    private static CatalogSnapshot? Decompress(byte[] compressed)
+    {
+        using var gzip = new GZipStream(new MemoryStream(compressed), CompressionMode.Decompress);
+        return JsonSerializer.Deserialize<CatalogSnapshot>(gzip, JsonOptions);
     }
 
 

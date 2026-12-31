@@ -6,7 +6,7 @@ using LootBase.Application.Players;
 using LootBase.Domain.Games;
 using LootBase.Infrastructure.Inventory;
 using LootBase.Infrastructure.Persistence;
-using Microsoft.Extensions.Caching.Distributed;
+using Microsoft.Extensions.Caching.Memory;
 
 namespace LootBase.Api.Endpoints;
 
@@ -41,7 +41,7 @@ public static class PlayerEndpoints
             string? exterior,
             string? rarity,
             LootBaseDbContext db,
-            IDistributedCache cache,
+            IMemoryCache cache,
             PriceTrendModelHolder modelHolder,
             ILoggerFactory loggerFactory,
             CancellationToken cancellationToken) =>
