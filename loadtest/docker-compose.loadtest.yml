@@ -1,0 +1,9 @@
+# Overlay for load tests: gives every backend replica a fixed CPU budget so
+# "more instances" means "more CPU", like separate hosts would. Without it a
+# single replica can already use every core of the dev machine and scaling
+# out shows nothing.
+#   docker compose -f docker-compose.yml -f loadtest/docker-compose.loadtest.yml up -d --scale backend=2
+services:
+  backend:
+    cpus: ${BACKEND_CPUS:-2}
+    mem_limit: ${BACKEND_MEMORY:-1g}
