@@ -3,7 +3,6 @@ using LootBase.Api.Endpoints;
 using LootBase.Application;
 using LootBase.Infrastructure;
 using LootBase.Infrastructure.Persistence;
-using LootBase.PricePrediction;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.HttpOverrides;
@@ -85,18 +84,14 @@ using (var scope = app.Services.CreateScope())
     var dbContext = scope.ServiceProvider.GetRequiredService<LootBaseDbContext>();
     if (dbContext.Database.IsRelational())
     {
+        // Safe with several instances starting at once: Npgsql locks the
+        // migrations history table for the duration
         dbContext.Database.Migrate();
-
-        // Trained and uploaded offline via the LootBase.PricePrediction CLI -
-        // no row yet (or no DB at all) just means items get no prediction
-        var artifact = await dbContext.PriceTrendModelArtifacts.FindAsync(1);
-        if (artifact is not null)
-        {
-            scope.ServiceProvider.GetRequiredService<PriceTrendModelHolder>().Model =
-                PriceTrendModel.LoadFromBytes(artifact.Bytes);
-        }
     }
 }
+
+// Warm up so the first requests already get predictions
+await app.Services.GetRequiredService<PriceTrendModelHolder>().GetModelAsync();
 
 // Render (and most PaaS hosts) terminate TLS at the proxy and forward plain
 // HTTP internally - without this, the app thinks every request is HTTP.

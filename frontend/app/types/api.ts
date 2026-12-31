@@ -101,7 +101,5 @@ export interface ItemDetails {
 
 export interface PricingPipelineStatus {
   totalItems: number
-  coveredItems: number
-  remainingItems: number
   lastDailySnapshotDate?: string | null
 }

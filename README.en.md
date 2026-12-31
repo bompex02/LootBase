@@ -138,7 +138,7 @@ Runtime values live in `.env` (copied from `.env.example`). Docker Compose injec
 | `Steam__ReturnUrl` | Backend callback URL for Steam OpenID. |
 | `Steam__FrontendBaseUrl` | Frontend base URL; redirect target after login (`/players/{steamId64}`). |
 | `Steam__WebApiKey` | Optional Steam Web API key for fetching profile names and avatars. |
-| `Steam__MarketBackfillSecret` | Secret for the `X-Backfill-Key` header used by pricing backfill endpoints. |
+| `Steam__MarketBackfillSecret` | Secret for the `X-Backfill-Key` header used by the internal job endpoints (snapshot, retrain). |
 | `Cors__AllowedOrigins__0` | Allowed frontend origin for CORS. |
 | `NUXT_API_BASE` | Backend URL that the Nuxt proxy forwards `/api/**` requests to. |
 
@@ -156,9 +156,8 @@ Runtime values live in `.env` (copied from `.env.example`). Docker Compose injec
 | `GET` | `/api/pricing/items?marketHashNames=...` | public | Bulk price lookup |
 | `GET` | `/api/pricing/items/{marketHashName}` | public | Single item price |
 | `GET` | `/api/pricing/history/{marketHashName}` | public | Price history (daily data points) |
-| `GET` | `/api/pricing/status` | public | Pricing pipeline coverage stats |
+| `GET` | `/api/pricing/status` | public | Catalog size and last daily snapshot |
 | `POST` | `/api/pricing/snapshot-all` | 🔑 key | Write today's price snapshot for all items |
-| `POST` | `/api/pricing/backfill-batch?batchSize=20` | 🔑 key | Backfill one batch of Steam market history |
 
 `🔑 key` endpoints require the `X-Backfill-Key` header matching `Steam__MarketBackfillSecret`.
 
@@ -169,7 +168,7 @@ Runtime values live in `.env` (copied from `.env.example`). Docker Compose injec
 | `User` | SteamId64, display name, avatar, login and sync metadata |
 | `InventoryItem` | Steam asset, market hash name, item details, and current price |
 | `InventorySnapshot` | Total inventory value at a point in time |
-| `ItemPriceSnapshot` | Daily price history per item (from Skinport + Steam market backfill) |
+| `ItemPriceSnapshot` | Daily price history per item (Skinport daily snapshots; older rows include imported Steam market history) |
 | `SteamMarketCredential` | Steam refresh token for the authenticated market history API |
 
 ## EF Core Migrations
