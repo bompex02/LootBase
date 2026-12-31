@@ -4,6 +4,7 @@ using LootBase.Application.Abstractions.Inventory;
 using LootBase.Application.Abstractions.Persistence;
 using LootBase.Application.Abstractions.Pricing;
 using LootBase.Infrastructure.Auth.Steam;
+using LootBase.Infrastructure.Coordination;
 using LootBase.Infrastructure.Inventory;
 using LootBase.Infrastructure.Persistence;
 using LootBase.Infrastructure.Pricing;
@@ -52,6 +53,7 @@ public static class ServiceCollectionExtensions
         if (string.IsNullOrWhiteSpace(redisConnectionString))
         {
             services.AddDistributedMemoryCache();
+            services.AddSingleton<IDistributedLock, InProcessDistributedLock>();
         }
         else
         {
@@ -67,6 +69,7 @@ public static class ServiceCollectionExtensions
             services.AddDataProtection()
                 .SetApplicationName("LootBase")
                 .PersistKeysToStackExchangeRedis(redisConnection, "LootBase-DataProtection-Keys");
+            services.AddSingleton<IDistributedLock, RedisDistributedLock>();
         }
 
         services.AddScoped<IUserRepository, EfUserRepository>();

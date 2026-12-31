@@ -1,7 +1,9 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using LootBase.Infrastructure.Coordination;
 using LootBase.Infrastructure.Persistence;
 using Microsoft.AspNetCore.DataProtection;
+using Microsoft.Extensions.Caching.Distributed;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -18,14 +20,28 @@ namespace LootBase.Infrastructure.Auth.Steam;
 // DB access runs in its own scope/DbContext: callers (e.g. the inventory
 // refresh) share the request's scoped LootBaseDbContext, and a failed token
 // save must not leave tracked entities behind for their SaveChangesAsync
+//
+// With several API instances, every refresh rotates the refresh token - two
+// instances refreshing at once would invalidate each other's token. So the
+// minted session is shared through the distributed cache, and only the
+// holder of a distributed lock may refresh
 public sealed class SteamAccessTokenProvider(
     HttpClient httpClient,
     IServiceScopeFactory scopeFactory,
     IOptions<SteamOptions> options,
     IDataProtectionProvider dataProtectionProvider,
+    IDistributedCache distributedCache,
+    IDistributedLock distributedLock,
     ILogger<SteamAccessTokenProvider> logger)
 {
     private static readonly TimeSpan RefreshMargin = TimeSpan.FromMinutes(10);
+    private const string SharedSessionKey = "steam:market-session";
+    private const string RefreshLockName = "steam-token-refresh";
+    // Covers a slow Steam call; released right after the refresh anyway
+    private static readonly TimeSpan RefreshLease = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan MaxWaitForOtherInstance = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan LockPollInterval = TimeSpan.FromMilliseconds(500);
+    // Keeps concurrent requests of this instance from all polling Redis
     private static readonly SemaphoreSlim RefreshLock = new(1, 1);
     // One immutable snapshot, swapped in a single write, so readers never see
     // a cookie and token (or expiry) from different refreshes
@@ -33,6 +49,7 @@ public sealed class SteamAccessTokenProvider(
 
     private readonly SteamOptions options = options.Value;
     private readonly IDataProtector refreshTokenProtector = dataProtectionProvider.CreateProtector("SteamMarketRefreshToken");
+    private readonly IDataProtector sharedSessionProtector = dataProtectionProvider.CreateProtector("SteamMarketSession");
 
     public async Task<string?> GetMarketCookieAsync(CancellationToken cancellationToken)
     {
@@ -60,18 +77,85 @@ public sealed class SteamAccessTokenProvider(
                 return fresh;
             }
 
-            var refreshToken = await GetCurrentRefreshTokenAsync(cancellationToken);
-            if (string.IsNullOrWhiteSpace(refreshToken))
+            var deadline = DateTimeOffset.UtcNow + MaxWaitForOtherInstance;
+            while (true)
             {
-                return null;
-            }
+                if (await ReadSharedSessionAsync(cancellationToken) is { } shared)
+                {
+                    cachedSession = shared;
+                    return shared;
+                }
 
-            return await RefreshAsync(refreshToken, cancellationToken);
+                await using (var lease = await distributedLock.TryAcquireAsync(RefreshLockName, RefreshLease))
+                {
+                    if (lease is not null)
+                    {
+                        // Another instance may have finished between the read above and taking the lock
+                        if (await ReadSharedSessionAsync(cancellationToken) is { } justRefreshed)
+                        {
+                            cachedSession = justRefreshed;
+                            return justRefreshed;
+                        }
+
+                        var refreshToken = await GetCurrentRefreshTokenAsync(cancellationToken);
+                        if (string.IsNullOrWhiteSpace(refreshToken))
+                        {
+                            return null;
+                        }
+
+                        return await RefreshAsync(refreshToken, cancellationToken);
+                    }
+                }
+
+                if (DateTimeOffset.UtcNow >= deadline)
+                {
+                    logger.LogWarning("Gave up waiting for another instance to refresh the Steam market access token.");
+                    return null;
+                }
+
+                await Task.Delay(LockPollInterval, cancellationToken);
+            }
         }
         finally
         {
             RefreshLock.Release();
         }
+    }
+
+    private async Task<CachedSession?> ReadSharedSessionAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            var protectedJson = await distributedCache.GetStringAsync(SharedSessionKey, cancellationToken);
+            if (string.IsNullOrWhiteSpace(protectedJson))
+            {
+                return null;
+            }
+
+            var session = JsonSerializer.Deserialize<CachedSession>(sharedSessionProtector.Unprotect(protectedJson));
+            return session is not null && DateTimeOffset.UtcNow < session.ExpiresAt ? session : null;
+        }
+        catch (Exception ex) when (ex is CryptographicException or JsonException)
+        {
+            logger.LogWarning(ex, "Shared Steam market session is unreadable; refreshing instead.");
+            return null;
+        }
+    }
+
+    private async Task WriteSharedSessionAsync(CachedSession session, CancellationToken cancellationToken)
+    {
+        if (session.ExpiresAt <= DateTimeOffset.UtcNow)
+        {
+            return;
+        }
+
+        // The access token is a full Steam login session - encrypted like the refresh token
+        var protectedJson = sharedSessionProtector.Protect(JsonSerializer.Serialize(session));
+        await distributedCache.SetStringAsync(
+            SharedSessionKey,
+            protectedJson,
+            new DistributedCacheEntryOptions { AbsoluteExpiration = session.ExpiresAt },
+            cancellationToken);
     }
 
     private async Task<string?> GetCurrentRefreshTokenAsync(CancellationToken cancellationToken)
@@ -158,6 +242,7 @@ public sealed class SteamAccessTokenProvider(
             : DateTimeOffset.UtcNow + RefreshMargin;
         var session = new CachedSession($"steamLoginSecure={steamId}%7C%7C{accessToken}", accessToken, expiresAt);
         cachedSession = session;
+        await WriteSharedSessionAsync(session, cancellationToken);
 
         logger.LogInformation("Refreshed the Steam market access token; valid until {ExpiresAt}.", expiresAt);
         return session;

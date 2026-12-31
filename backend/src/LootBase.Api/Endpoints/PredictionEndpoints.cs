@@ -43,7 +43,7 @@ public static class PredictionEndpoints
         CancellationToken cancellationToken)
     {
         var predictions = new Dictionary<string, PricePredictionDto>();
-        if (modelHolder.Model is not { } model)
+        if (await modelHolder.GetModelAsync() is not { } model)
         {
             return predictions;
         }
@@ -108,8 +108,7 @@ public static class PredictionEndpoints
     {
         // Meant for a weekly scheduler (GitHub Actions), same auth gate as
         // the pricing jobs - runs to completion within the request like
-        // snapshot-all, and swaps the live in-memory model immediately so no
-        // redeploy/restart is needed to pick up the retrained one
+        // snapshot-all; no redeploy/restart is needed to pick up the retrained model
         app.MapPost("/api/predictions/retrain", async (
             HttpRequest request,
             LootBaseDbContext db,
@@ -122,8 +121,11 @@ public static class PredictionEndpoints
                 return Results.Unauthorized();
             }
 
+            // Saves the artifact to the DB; this instance swaps it in now,
+            // the others within PriceTrendModelHolder's check interval
             var result = await PriceTrendTraining.RunAsync(db, cancellationToken);
-            modelHolder.Model = result.Model;
+            modelHolder.Invalidate();
+            await modelHolder.GetModelAsync();
 
             return Results.Ok(new
             {

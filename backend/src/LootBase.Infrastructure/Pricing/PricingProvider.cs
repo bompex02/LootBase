@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using LootBase.Application.Abstractions.Pricing;
+using LootBase.Infrastructure.Coordination;
 using Microsoft.Extensions.Caching.Distributed;
 using Microsoft.Extensions.Logging;
 
@@ -11,6 +12,7 @@ namespace LootBase.Infrastructure.Pricing;
 public sealed class PricingProvider(
     HttpClient httpClient,
     IDistributedCache distributedCache,
+    IDistributedLock distributedLock,
     ItemPriceSnapshotStore snapshotStore,
     ILogger<PricingProvider> logger) : IPricingCatalog, IPricingHistoryProvider
 {
@@ -18,6 +20,10 @@ public sealed class PricingProvider(
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly ConcurrentDictionary<string, CatalogSnapshot> MemoryCache = new(StringComparer.OrdinalIgnoreCase);
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> Locks = new(StringComparer.OrdinalIgnoreCase);
+    // Covers the multi-MB download; released right after it anyway
+    private static readonly TimeSpan CatalogFetchLease = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan MaxWaitForOtherInstance = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan LockPollInterval = TimeSpan.FromMilliseconds(500);
 
 
     public async Task<PriceQuote?> GetPriceAsync(
@@ -233,12 +239,49 @@ public sealed class PricingProvider(
                 return distributedSnapshot;
             }
 
-            var fetched = await FetchCatalogAsync(currency, cacheKey, cancellationToken);
+            var fetched = await FetchCatalogOnceAcrossInstancesAsync(currency, cacheKey, cancellationToken);
             return fetched ?? cached ?? distributedSnapshot;
         }
         finally
         {
             gate.Release();
+        }
+    }
+
+    // Skinport allows only a handful of calls per 5 minutes on this endpoint.
+    // When the cache expires, one instance downloads and the others wait for
+    // it and then read its result from the distributed cache
+    private async Task<CatalogSnapshot?> FetchCatalogOnceAcrossInstancesAsync(
+        string currency,
+        string cacheKey,
+        CancellationToken cancellationToken)
+    {
+        var deadline = DateTimeOffset.UtcNow + MaxWaitForOtherInstance;
+        while (true)
+        {
+            await using (var lease = await distributedLock.TryAcquireAsync($"skinport-catalog:{currency}", CatalogFetchLease))
+            {
+                if (lease is not null)
+                {
+                    var justFetched = await ReadDistributedCacheAsync(cacheKey, cancellationToken);
+                    if (justFetched is not null && justFetched.ExpiresAt > DateTimeOffset.UtcNow)
+                    {
+                        MemoryCache[cacheKey] = justFetched;
+                        return justFetched;
+                    }
+
+                    return await FetchCatalogAsync(currency, cacheKey, cancellationToken);
+                }
+            }
+
+            if (DateTimeOffset.UtcNow >= deadline)
+            {
+                // Caller falls back to the stale snapshot, if there is one
+                logger.LogWarning("Gave up waiting for another instance to fetch the Skinport catalog.");
+                return null;
+            }
+
+            await Task.Delay(LockPollInterval, cancellationToken);
         }
     }
 

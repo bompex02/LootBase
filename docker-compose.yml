@@ -4,20 +4,24 @@ services:
       dockerfile: ./frontend/Dockerfile
     container_name: lootbase-node
     environment:
-      NUXT_API_BASE: "http://backend:5188" # server-only, used by the Nitro proxy for all API calls
+      NUXT_API_BASE: "http://backend-lb:5188" # server-only, used by the Nitro proxy for all API calls
     ports:
       - "3000:3000"
     depends_on:
-      backend:
+      backend-lb:
         condition: service_started
 
+  # No container_name / host port, so it can run as several replicas:
+  #   docker compose up -d --scale backend=3
+  # Everything reaches it through backend-lb.
   backend:
     build:
       dockerfile: ./backend/Dockerfile
-    container_name: lootbase-backend
     environment:
       ASPNETCORE_ENVIRONMENT: Production
-      ConnectionStrings__LootBase: "Host=postgres;Port=5432;Database=${POSTGRES_DB};Username=${POSTGRES_USER};Password=${POSTGRES_PASSWORD}"
+      # Npgsql pools up to 100 connections per instance by default - capped so
+      # replicas x pool size stays below Postgres' max_connections
+      ConnectionStrings__LootBase: "Host=postgres;Port=5432;Database=${POSTGRES_DB};Username=${POSTGRES_USER};Password=${POSTGRES_PASSWORD};Maximum Pool Size=${DB_POOL_SIZE:-30}"
       ConnectionStrings__Redis: "redis:6379"
       Steam__Realm: ${Steam__Realm}
       Steam__ReturnUrl: ${Steam__ReturnUrl}
@@ -26,17 +30,29 @@ services:
       Steam__MarketRefreshToken: ${Steam__MarketRefreshToken}
       Steam__MarketBackfillSecret: ${Steam__MarketBackfillSecret}
       Cors__AllowedOrigins__0: ${Cors__AllowedOrigins__0}
-    ports:
-      - "5188:5188"
+    expose:
+      - "5188"
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
 
+  backend-lb:
+    image: nginx:1.29-alpine
+    container_name: lootbase-backend-lb
+    volumes:
+      - ./nginx/backend-lb.conf:/etc/nginx/conf.d/default.conf:ro
+    ports:
+      - "5188:5188"
+    depends_on:
+      backend:
+        condition: service_started
+
   postgres:
     image: postgres:18
     container_name: lootbase-postgres
+    command: ["postgres", "-c", "max_connections=${POSTGRES_MAX_CONNECTIONS:-200}"]
     environment:
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}

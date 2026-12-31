@@ -1,9 +1,11 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
 using LootBase.Application.Abstractions.Inventory;
 using LootBase.Domain.Games;
 using LootBase.Infrastructure.Auth.Steam;
+using Microsoft.Extensions.Caching.Distributed;
 using Microsoft.Extensions.Logging;
 
 namespace LootBase.Infrastructure.Inventory;
@@ -11,6 +13,7 @@ namespace LootBase.Infrastructure.Inventory;
 public sealed class Cs2SteamInventoryProvider(
     HttpClient httpClient,
     SteamAccessTokenProvider accessTokenProvider,
+    IDistributedCache distributedCache,
     ILogger<Cs2SteamInventoryProvider> logger) : IInventoryProvider
 {
     // Stable text so callers (PlayerEndpoints) can match on it without a dedicated exception type
@@ -27,15 +30,15 @@ public sealed class Cs2SteamInventoryProvider(
     // steamcommunity.com/inventory only allows a handful of anonymous requests
     // per minute per IP - and on a cloud host that IP is shared with other
     // tenants. Calling again while blocked only extends the block, so we
-    // remember it and fail fast until it should have expired
+    // remember it and fail fast until it should have expired. Kept in the
+    // distributed cache: every API instance shares the same outbound IP
     private static readonly TimeSpan DefaultCommunityCooldown = TimeSpan.FromMinutes(2);
     // A bogus Retry-After (or a proxy's) must not lock everybody out for a day
     private static readonly TimeSpan MaxCommunityCooldown = TimeSpan.FromMinutes(15);
     // A real inventory is a handful of pages; this only stops runaway cursors
     private const int MaxPages = 50;
     private static readonly TimeSpan DelayBetweenCommunityPages = TimeSpan.FromSeconds(2);
-    private static readonly Lock CommunityCooldownLock = new();
-    private static DateTimeOffset communityCooldownUntil = DateTimeOffset.MinValue;
+    private const string CommunityCooldownKey = "steam:community-cooldown-until";
 
     public int AppId => SteamGames.CounterStrike2;
 
@@ -49,7 +52,8 @@ public sealed class Cs2SteamInventoryProvider(
         // An empty result might just be a private inventory - let
         // steamcommunity.com decide, unless it is blocked right now: asking
         // anyway would turn a clear answer into a rate-limit error
-        if (webApiInventory is { Count: > 0 } || (webApiInventory is not null && IsCommunityCoolingDown()))
+        if (webApiInventory is { Count: > 0 } ||
+            (webApiInventory is not null && await GetCommunityCooldownAsync(cancellationToken) > TimeSpan.Zero))
         {
             return webApiInventory;
         }
@@ -149,7 +153,11 @@ public sealed class Cs2SteamInventoryProvider(
         string? startAssetId,
         CancellationToken cancellationToken)
     {
-        ThrowIfCommunityCoolingDown();
+        var remaining = await GetCommunityCooldownAsync(cancellationToken);
+        if (remaining > TimeSpan.Zero)
+        {
+            throw new SteamRateLimitedException(remaining);
+        }
 
         var query = $"l=english&count={PageSize}";
         if (!string.IsNullOrWhiteSpace(startAssetId))
@@ -168,7 +176,7 @@ public sealed class Cs2SteamInventoryProvider(
 
         if (response.StatusCode == HttpStatusCode.TooManyRequests)
         {
-            var cooldown = StartCommunityCooldown(response.Headers.RetryAfter);
+            var cooldown = await StartCommunityCooldownAsync(response.Headers.RetryAfter, cancellationToken);
             logger.LogWarning("steamcommunity.com inventory request was rate limited (429); pausing it for {Cooldown}.", cooldown);
             throw new SteamRateLimitedException(cooldown);
         }
@@ -263,24 +271,16 @@ public sealed class Cs2SteamInventoryProvider(
             .ToList();
     }
 
-    private static bool IsCommunityCoolingDown()
+    private async Task<TimeSpan> GetCommunityCooldownAsync(CancellationToken cancellationToken)
     {
-        lock (CommunityCooldownLock)
+        var stored = await distributedCache.GetStringAsync(CommunityCooldownKey, cancellationToken);
+        if (!long.TryParse(stored, out var untilUnixMs))
         {
-            return communityCooldownUntil > DateTimeOffset.UtcNow;
+            return TimeSpan.Zero;
         }
-    }
 
-    private static void ThrowIfCommunityCoolingDown()
-    {
-        lock (CommunityCooldownLock)
-        {
-            var remaining = communityCooldownUntil - DateTimeOffset.UtcNow;
-            if (remaining > TimeSpan.Zero)
-            {
-                throw new SteamRateLimitedException(remaining);
-            }
-        }
+        var remaining = DateTimeOffset.FromUnixTimeMilliseconds(untilUnixMs) - DateTimeOffset.UtcNow;
+        return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
     }
 
     // Retry-After is either a delta or an HTTP date
@@ -292,14 +292,18 @@ public sealed class Cs2SteamInventoryProvider(
             : DefaultCommunityCooldown;
     }
 
-    private static TimeSpan StartCommunityCooldown(RetryConditionHeaderValue? retryAfter)
+    private async Task<TimeSpan> StartCommunityCooldownAsync(
+        RetryConditionHeaderValue? retryAfter,
+        CancellationToken cancellationToken)
     {
         var cooldown = ParseRetryAfter(retryAfter);
+        var until = DateTimeOffset.UtcNow.Add(cooldown);
 
-        lock (CommunityCooldownLock)
-        {
-            communityCooldownUntil = DateTimeOffset.UtcNow.Add(cooldown);
-        }
+        await distributedCache.SetStringAsync(
+            CommunityCooldownKey,
+            until.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture),
+            new DistributedCacheEntryOptions { AbsoluteExpiration = until },
+            cancellationToken);
 
         return cooldown;
     }
