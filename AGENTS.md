@@ -30,7 +30,7 @@ There are no test projects. CI (`pr-checks.yml`) runs exactly these:
 
 - `dotnet run --project backend/src/LootBase.PricePrediction` trains and **uploads the model to the DB in `ConnectionStrings__LootBase`**. Never point it at prod without approval.
 - Never print or commit secrets (`.env`, connection strings, `Steam__*` keys).
-- Render deploys from the `deploy/render` branch (fast-forward from `main`). Only on explicit request.
+- Render deploys from `main`, so every merge to `main` is a deploy. Merge only on explicit request.
 
 ## Git workflow
 
