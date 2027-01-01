@@ -23,8 +23,9 @@ coverage/
 *.dump
 *.sql.gz
 
-# Trained ML models - generated from the DB, not source
-backend/src/LootBase.PricePrediction/*.zip
+# Local copy of the trained ML model written by the PricePrediction CLI.
+# The path is relative to the cwd it runs from (repo root or project dir), so match anywhere.
+price-trend-model.zip
 
 # Logs
 *.log
