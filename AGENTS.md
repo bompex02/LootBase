@@ -38,3 +38,4 @@ There are no test projects. CI (`pr-checks.yml`) runs exactly these:
 - Atomic commits; one-line Conventional Commits messages (`feat:`, `fix:`, `docs:`, `ci:` ...).
 - No `Co-Authored-By` trailer, no "Generated with" footer.
 - PR descriptions: short English bullet points.
+- Issues and PRs end with the line `Found and written with an AI assistant`.
