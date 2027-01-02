@@ -29,7 +29,7 @@ if (args is ["predict", var marketHashName])
 }
 
 // Read-only CV to try ideas without touching the live model:
-//   dotnet run -- cv-only   (compares training noise filters one by one)
+//   dotnet run -- cv-only   (compares the basic feature set with the market-regime features)
 // Any other argument is rejected, so a typo can never fall through to the
 // final training + DB upload below
 if (args.Length > 0 && args is not ["cv-only"])
@@ -43,17 +43,17 @@ var cvOnly = args is ["cv-only"];
 
 // Cross-validate first: is the single-split number from before trustworthy,
 // or was it a lucky/unlucky slice of the timeline?
-foreach (var dropNoise in cvOnly ? Enum.GetValues<NoiseFilter>() : [NoiseFilter.All])
+foreach (var featureSet in cvOnly ? Enum.GetValues<FeatureSet>() : [FeatureSet.Regime])
 {
-    Console.WriteLine($"\n--- {CrossValidationFolds}-fold rolling time-series cross-validation (drop from training: {dropNoise}) ---");
+    Console.WriteLine($"\n--- {CrossValidationFolds}-fold rolling time-series cross-validation (features: {featureSet}) ---");
     var accuracies = new List<double>();
     var aucs = new List<double>();
     var fold = 1;
 
-    foreach (var (foldTrain, foldTest, foldRecent) in dataset.RollingSplits(PriceTrendTraining.TestWindowDays, CrossValidationFolds, dropNoise))
+    foreach (var (foldTrain, foldTest, foldRecent) in dataset.RollingSplits(PriceTrendTraining.TestWindowDays, CrossValidationFolds))
     {
         var foldModel = new PriceTrendModel();
-        foldModel.Train(foldTrain);
+        foldModel.Train(foldTrain, featureSet);
         foldModel.SetPriorShift(foldTrain, foldRecent);
         var metrics = foldModel.Evaluate(foldTest);
 

@@ -4,8 +4,29 @@ using Microsoft.ML.Data;
 namespace LootBase.PricePrediction;
 
 /// <summary>Trains, evaluates, (de)serializes, and runs single predictions for the "does the price go up within the horizon" binary classifier.</summary>
+/// <summary>Basic = the original 6 item features (baseline for cv-only), Regime = plus long lags, market state and weekday.</summary>
+public enum FeatureSet
+{
+    Basic,
+    Regime
+}
+
 public sealed class PriceTrendModel
 {
+    private static readonly string[] BasicFeatures =
+    [
+        nameof(TrainingSample.Price), nameof(TrainingSample.Return1), nameof(TrainingSample.Return3),
+        nameof(TrainingSample.Quantity), nameof(TrainingSample.Volatility), nameof(TrainingSample.QuantityTrend)
+    ];
+
+    private static readonly string[] RegimeFeatures =
+    [
+        ..BasicFeatures,
+        nameof(TrainingSample.Return7), nameof(TrainingSample.Return14), nameof(TrainingSample.Return30),
+        nameof(TrainingSample.Market1), nameof(TrainingSample.Market3), nameof(TrainingSample.Market7),
+        nameof(TrainingSample.Breadth7), nameof(TrainingSample.RelReturn7), nameof(TrainingSample.Weekday)
+    ];
+
     public const string DefaultModelPath = "price-trend-model.zip";
 
     // seed: 1 is a good balance between reproducibility and randomness, 
@@ -19,12 +40,11 @@ public sealed class PriceTrendModel
     private ITransformer? trained;
     private DataViewSchema? trainingSchema;
 
-    public void Train(IReadOnlyList<TrainingSample> trainSamples)
+    public void Train(IReadOnlyList<TrainingSample> trainSamples, FeatureSet featureSet = FeatureSet.Regime)
     {
         // ML.NET pipeline: concatenate features into one vector, then train a FastTree binary classifier
         var pipeline = ml.Transforms
-            .Concatenate("Features", nameof(TrainingSample.Price), nameof(TrainingSample.Return1), nameof(TrainingSample.Return3),
-                nameof(TrainingSample.Quantity), nameof(TrainingSample.Volatility), nameof(TrainingSample.QuantityTrend))
+            .Concatenate("Features", featureSet == FeatureSet.Basic ? BasicFeatures : RegimeFeatures)
             .Append(ml.BinaryClassification.Trainers.FastTree(labelColumnName: nameof(TrainingSample.GoesUp)));
 
         // load training data from in-memory collection

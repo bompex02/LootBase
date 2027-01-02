@@ -68,6 +68,96 @@ public sealed class PriceTrendDataset
         return (float)((decimal)Math.Sqrt((double)variance) / mean);
     }
 
+    private readonly record struct Row(string Item, DateOnly Date, decimal Price, int Quantity);
+
+    // Market-wide state on one date. Returns are winsorized to +-50% so a few
+    // cheap items with price jumps can't dominate the average
+    private readonly record struct Market(float Return1, float Return3, float Return7, float Breadth7);
+
+    private static readonly int[] MarketLags = [1, 3, 7];
+
+    /// <summary>
+    /// Average trailing return over 1/3/7 calendar days and the share of items above
+    /// their price 7 days ago, per date. Exact-date lookups only. One definition for
+    /// training and serving - that is the whole point of this method.
+    /// </summary>
+    private static Dictionary<DateOnly, Market> BuildMarket(IReadOnlyList<Row> rows, IReadOnlySet<DateOnly>? onlyDates = null)
+    {
+        var priceAt = new Dictionary<(string, DateOnly), decimal>(rows.Count);
+        foreach (var row in rows)
+        {
+            priceAt[(row.Item, row.Date)] = row.Price;
+        }
+
+        var sums = new Dictionary<DateOnly, (double[] Sum, int[] Count, int Up)>();
+        foreach (var row in rows)
+        {
+            if (onlyDates is not null && !onlyDates.Contains(row.Date))
+            {
+                continue;
+            }
+
+            if (!sums.TryGetValue(row.Date, out var acc))
+            {
+                sums[row.Date] = acc = (new double[MarketLags.Length], new int[MarketLags.Length], 0);
+            }
+
+            for (var l = 0; l < MarketLags.Length; l++)
+            {
+                if (priceAt.TryGetValue((row.Item, row.Date.AddDays(-MarketLags[l])), out var old) && old > 0)
+                {
+                    acc.Sum[l] += Math.Clamp(Return(row.Price, old), -0.5f, 0.5f);
+                    acc.Count[l]++;
+                    if (MarketLags[l] == 7 && row.Price > old)
+                    {
+                        acc.Up++;
+                    }
+                }
+            }
+
+            sums[row.Date] = acc;
+        }
+
+        return sums.ToDictionary(
+            x => x.Key,
+            x => new Market(
+                x.Value.Count[0] == 0 ? 0f : (float)(x.Value.Sum[0] / x.Value.Count[0]),
+                x.Value.Count[1] == 0 ? 0f : (float)(x.Value.Sum[1] / x.Value.Count[1]),
+                x.Value.Count[2] == 0 ? 0f : (float)(x.Value.Sum[2] / x.Value.Count[2]),
+                x.Value.Count[2] == 0 ? 0f : x.Value.Up / (float)x.Value.Count[2]));
+    }
+
+    // Shared by training, serving and SelfCheck. lag1..lag3 are the item's previous
+    // snapshots (by row, as before); the longer lags and the market use calendar dates
+    private static TrainingSample Features(
+        Row today, Row lag1, Row lag2, Row lag3,
+        IReadOnlyDictionary<DateOnly, decimal> itemPriceByDate, Market market, bool goesUp)
+    {
+        float Lag(int days) =>
+            itemPriceByDate.TryGetValue(today.Date.AddDays(-days), out var old) ? Return(today.Price, old) : 0f;
+
+        var return7 = Lag(7);
+        return new TrainingSample
+        {
+            Price = (float)today.Price,
+            Return1 = Return(today.Price, lag1.Price),
+            Return3 = Return(today.Price, lag3.Price),
+            Quantity = today.Quantity,
+            Volatility = Volatility([lag3.Price, lag2.Price, lag1.Price, today.Price]),
+            QuantityTrend = Return(today.Quantity, lag3.Quantity),
+            Return7 = return7,
+            Return14 = Lag(14),
+            Return30 = Lag(30),
+            Market1 = market.Return1,
+            Market3 = market.Return3,
+            Market7 = market.Return7,
+            Breadth7 = market.Breadth7,
+            RelReturn7 = return7 - market.Return7,
+            Weekday = (float)today.Date.DayOfWeek,
+            GoesUp = goesUp
+        };
+    }
+
     /// <summary>Builds today's feature row for a single item, for a live prediction. Null if there isn't enough history yet.</summary>
     public static async Task<TrainingSample?> GetLatestFeaturesAsync(LootBaseDbContext db, string marketHashName, CancellationToken cancellationToken = default)
     {
@@ -88,33 +178,88 @@ public sealed class PriceTrendDataset
                 LastFour = group
                     .OrderByDescending(s => s.CapturedDate)
                     .Take(4)
-                    .Select(s => new { Price = s.Price!.Value, s.Quantity })
+                    .Select(s => new { s.CapturedDate, Price = s.Price!.Value, s.Quantity })
                     .ToList()
             })
             .ToListAsync(cancellationToken);
 
         // Same "need 3 days of lag history" requirement as training
-        return latest
-            .Where(item => item.LastFour.Count == 4)
-            .ToDictionary(item => item.MarketHashName, item =>
+        var ready = latest.Where(item => item.LastFour.Count == 4).ToList();
+        if (ready.Count == 0)
+        {
+            return [];
+        }
+
+        // All items on the dates the features look at: gives the market state and
+        // the long lags in one go. ponytail: ~6 dates x all items per call (tens of
+        // thousands of rows) - cache per day if /api/predictions ever gets hit hard
+        var todays = ready.Select(item => item.LastFour[0].CapturedDate).ToHashSet();
+        var needed = todays
+            .SelectMany(d => new[] { 0, 1, 3, 7, 14, 30 }.Select(days => d.AddDays(-days)))
+            .Distinct()
+            .ToList();
+
+        var history = (await db.ItemPriceSnapshots
+            .AsNoTracking()
+            .Where(s => s.Source == "skinport" && s.Price != null && needed.Contains(s.CapturedDate))
+            .Select(s => new { s.MarketHashName, s.CapturedDate, Price = s.Price!.Value, s.Quantity })
+            .ToListAsync(cancellationToken))
+            .Select(s => new Row(s.MarketHashName, s.CapturedDate, s.Price, s.Quantity))
+            .ToList();
+
+        var market = BuildMarket(history, todays);
+        var priceByItem = history
+            .GroupBy(row => row.Item)
+            .ToDictionary(g => g.Key, g => g.ToDictionary(row => row.Date, row => row.Price));
+
+        return ready.ToDictionary(item => item.MarketHashName, item =>
+        {
+            var rows = item.LastFour.Select(x => new Row(item.MarketHashName, x.CapturedDate, x.Price, x.Quantity)).ToList();
+            return Features(
+                rows[0], rows[1], rows[2], rows[3],
+                priceByItem.GetValueOrDefault(item.MarketHashName) ?? [],
+                market.GetValueOrDefault(rows[0].Date),
+                goesUp: false);
+        });
+    }
+
+    // Labeled samples for every item/day that has 3 snapshots of history and a
+    // price horizonDays later. Shared by LoadAsync and SelfCheck
+    private static List<(DateOnly Date, TrainingSample Sample, NoiseFilter Noise)> BuildSamples(IReadOnlyList<Row> rows, int horizonDays)
+    {
+        var market = BuildMarket(rows);
+        var dated = new List<(DateOnly Date, TrainingSample Sample, NoiseFilter Noise)>();
+
+        foreach (var itemRows in rows.GroupBy(row => row.Item))
+        {
+            var series = itemRows.OrderBy(row => row.Date).ToList();
+            var priceByDate = series.ToDictionary(row => row.Date, row => row.Price);
+
+            // Start at 3 so the lag features always exist
+            for (var i = 3; i < series.Count; i++)
             {
-                var lastFour = item.LastFour;
-                return new TrainingSample
+                var today = series[i];
+
+                // Only usable as training data if we can see horizonDays into the future
+                if (!priceByDate.TryGetValue(today.Date.AddDays(horizonDays), out var futurePrice))
                 {
-                    Price = (float)lastFour[0].Price,
-                    Return1 = Return(lastFour[0].Price, lastFour[1].Price),
-                    Return3 = Return(lastFour[0].Price, lastFour[3].Price),
-                    Quantity = lastFour[0].Quantity,
-                    Volatility = Volatility(lastFour.Select(x => x.Price).ToList()),
-                    QuantityTrend = Return(lastFour[0].Quantity, lastFour[3].Quantity)
-                };
-            });
+                    continue;
+                }
+
+                dated.Add((
+                    today.Date,
+                    Features(today, series[i - 1], series[i - 2], series[i - 3], priceByDate, market.GetValueOrDefault(today.Date), futurePrice > today.Price),
+                    NoiseOf(today.Price, today.Quantity, Return(futurePrice, today.Price))));
+            }
+        }
+
+        return dated;
     }
 
     public static async Task<PriceTrendDataset> LoadAsync(LootBaseDbContext db, int horizonDays, CancellationToken cancellationToken = default)
     {
-        // Project in the query instead of materializing full entities - this is ~1.8M rows
-        var rows = await db.ItemPriceSnapshots
+        // Project in the query instead of materializing full entities
+        var rows = (await db.ItemPriceSnapshots
             .AsNoTracking()
             .Where(snapshot => snapshot.Source == "skinport" && snapshot.Price != null)
             .Select(snapshot => new
@@ -124,41 +269,13 @@ public sealed class PriceTrendDataset
                 Price = snapshot.Price!.Value,
                 snapshot.Quantity
             })
-            .ToListAsync(cancellationToken);
+            .ToListAsync(cancellationToken))
+            .Select(r => new Row(r.MarketHashName, r.CapturedDate, r.Price, r.Quantity))
+            .ToList();
 
         Console.WriteLine($"Loaded {rows.Count:N0} daily snapshots.");
 
-        var dated = new List<(DateOnly Date, TrainingSample Sample, NoiseFilter Noise)>();
-
-        foreach (var itemRows in rows.GroupBy(row => row.MarketHashName))
-        {
-            var series = itemRows.OrderBy(row => row.CapturedDate).ToList();
-            var priceByDate = series.ToDictionary(row => row.CapturedDate, row => row.Price);
-
-            // Start at 3 so the lag features below always exist
-            for (var i = 3; i < series.Count; i++)
-            {
-                var today = series[i];
-
-                // Only usable as training data if we can see horizonDays into the future
-                if (!priceByDate.TryGetValue(today.CapturedDate.AddDays(horizonDays), out var futurePrice))
-                {
-                    continue;
-                }
-
-                dated.Add((today.CapturedDate, new TrainingSample
-                {
-                    Price = (float)today.Price,
-                    Return1 = Return(today.Price, series[i - 1].Price),
-                    Return3 = Return(today.Price, series[i - 3].Price),
-                    Quantity = today.Quantity,
-                    Volatility = Volatility([series[i - 3].Price, series[i - 2].Price, series[i - 1].Price, today.Price]),
-                    QuantityTrend = Return(today.Quantity, series[i - 3].Quantity),
-                    GoesUp = futurePrice > today.Price
-                },
-                NoiseOf(today.Price, today.Quantity, Return(futurePrice, today.Price))));
-            }
-        }
+        var dated = BuildSamples(rows, horizonDays);
 
         Console.WriteLine($"Built {dated.Count:N0} training samples.");
         return new PriceTrendDataset(dated, horizonDays);
@@ -168,7 +285,7 @@ public sealed class PriceTrendDataset
     /// Splits by date, not randomly: a random split would leak future prices of the
     /// same item into training and make the model look far better than it is.
     /// </summary>
-    public (IReadOnlyList<TrainingSample> Train, IReadOnlyList<TrainingSample> Test, IReadOnlyList<TrainingSample> Recent) SplitByDate(int testWindowDays, NoiseFilter dropFromTraining = NoiseFilter.All)
+    public (IReadOnlyList<TrainingSample> Train, IReadOnlyList<TrainingSample> Test, IReadOnlyList<TrainingSample> Recent) SplitByDate(int testWindowDays, NoiseFilter dropFromTraining = NoiseFilter.None)
     {
         var cutoff = dated.Max(d => d.Date).AddDays(-testWindowDays);
         var train = dated.Where(d => d.Date <= cutoff && (d.Noise & dropFromTraining) == 0).Select(d => d.Sample).ToList();
@@ -184,7 +301,7 @@ public sealed class PriceTrendDataset
     /// Never shuffles - a random/k-fold split would leak future prices into
     /// training and make every fold's score look better than it really is.
     /// </summary>
-    public IEnumerable<(IReadOnlyList<TrainingSample> Train, IReadOnlyList<TrainingSample> Test, IReadOnlyList<TrainingSample> Recent)> RollingSplits(int testWindowDays, int folds, NoiseFilter dropFromTraining = NoiseFilter.All)
+    public IEnumerable<(IReadOnlyList<TrainingSample> Train, IReadOnlyList<TrainingSample> Test, IReadOnlyList<TrainingSample> Recent)> RollingSplits(int testWindowDays, int folds, NoiseFilter dropFromTraining = NoiseFilter.None)
     {
         var lastDate = dated.Max(d => d.Date);
 
@@ -206,54 +323,48 @@ public sealed class PriceTrendDataset
     }
 
     // ponytail: no DB, no test project in this solution yet - plain asserts on
-    // synthetic data are the cheapest thing that catches a broken lag/label
+    // synthetic data are the cheapest thing that catches a broken lag/label/market
     // calculation. Promote to a real test project once one exists.
     public static void SelfCheck()
     {
-        var dated = new List<(DateOnly Date, TrainingSample Sample)>();
-        var rows = new (string Item, DateOnly Date, decimal Price, int Quantity)[]
+        Row R(string item, int day, decimal price) => new(item, new DateOnly(2026, 1, day), price, 5);
+        var rows = new[]
         {
-            ("A", new DateOnly(2026, 1, 1), 10m, 5),
-            ("A", new DateOnly(2026, 1, 2), 11m, 5),
-            ("A", new DateOnly(2026, 1, 3), 12m, 5),
-            ("A", new DateOnly(2026, 1, 4), 13m, 5),
-            ("A", new DateOnly(2026, 1, 11), 20m, 5) // +7 days from day 4 -> price went up
+            R("A", 1, 10m), R("A", 2, 11m), R("A", 3, 12m), R("A", 4, 13m), R("A", 11, 20m), // +7 days from day 4 -> went up
+            R("B", 1, 100m), R("B", 2, 100m), R("B", 3, 100m), R("B", 4, 100m), R("B", 11, 100m) // flat
         };
 
-        foreach (var itemRows in rows.GroupBy(r => r.Item))
+        var dated = BuildSamples(rows, 7);
+        if (dated.Count != 2)
         {
-            var series = itemRows.OrderBy(r => r.Date).ToList();
-            var priceByDate = series.ToDictionary(r => r.Date, r => r.Price);
-
-            for (var i = 3; i < series.Count; i++)
-            {
-                var today = series[i];
-                if (!priceByDate.TryGetValue(today.Date.AddDays(7), out var future))
-                {
-                    continue;
-                }
-
-                dated.Add((today.Date, new TrainingSample
-                {
-                    Price = (float)today.Price,
-                    Return1 = Return(today.Price, series[i - 1].Price),
-                    Return3 = Return(today.Price, series[i - 3].Price),
-                    Quantity = today.Quantity,
-                    Volatility = Volatility([series[i - 3].Price, series[i - 2].Price, series[i - 1].Price, today.Price]),
-                    QuantityTrend = Return(today.Quantity, series[i - 3].Quantity),
-                    GoesUp = future > today.Price
-                }));
-            }
-        }
-
-        if (dated.Count != 1)
-        {
-            throw new InvalidOperationException($"SelfCheck failed: expected 1 sample, got {dated.Count}.");
+            throw new InvalidOperationException($"SelfCheck failed: expected 2 samples, got {dated.Count}.");
         }
 
         // day 4: price 13, lag1 12 -> +8.33%, lag3 10 -> +30%
         // volatility over [10,11,12,13]: mean 11.5, stddev ~1.118 -> ~0.0972
         // quantity stays 5 the whole series -> QuantityTrend 0
+        // market = average of A and B: B is flat, so half of A's return
+        var sample = dated.Single(d => d.Sample.Price == 13f).Sample;
+        if (Math.Abs(sample.Return1 - 1f / 12f) > 0.001f ||
+            Math.Abs(sample.Return3 - 0.3f) > 0.001f ||
+            Math.Abs(sample.Volatility - 0.0972f) > 0.001f ||
+            sample.QuantityTrend != 0f ||
+            Math.Abs(sample.Market1 - 1f / 24f) > 0.001f ||
+            Math.Abs(sample.Market3 - 0.15f) > 0.001f ||
+            sample.Return7 != 0f || sample.Market7 != 0f || sample.Breadth7 != 0f || // no snapshot 7 days before day 4
+            sample.Weekday != (float)DayOfWeek.Sunday ||
+            !sample.GoesUp)
+        {
+            throw new InvalidOperationException("SelfCheck failed: feature/label values don't match the synthetic series.");
+        }
+
+        // day 11 vs day 4: A +53.8% (winsorized to +50%), B flat -> mean +25%, 1 of 2 items up
+        var day11 = BuildMarket(rows)[new DateOnly(2026, 1, 11)];
+        if (Math.Abs(day11.Return7 - 0.25f) > 0.001f || Math.Abs(day11.Breadth7 - 0.5f) > 0.001f)
+        {
+            throw new InvalidOperationException("SelfCheck failed: market state.");
+        }
+
         // dead zone + price/quantity floor
         if (NoiseOf(13m, 5, 0.54f) != NoiseFilter.None ||
             NoiseOf(13m, 5, 0f) != NoiseFilter.SmallMove ||
@@ -262,17 +373,6 @@ public sealed class PriceTrendDataset
             NoiseOf(0.05m, 5, 0f) != NoiseFilter.All)
         {
             throw new InvalidOperationException("SelfCheck failed: noise filter thresholds.");
-        }
-
-        var sample = dated[0].Sample;
-        if (sample.Price != 13f ||
-            Math.Abs(sample.Return1 - 1f / 12f) > 0.001f ||
-            Math.Abs(sample.Return3 - 0.3f) > 0.001f ||
-            Math.Abs(sample.Volatility - 0.0972f) > 0.001f ||
-            sample.QuantityTrend != 0f ||
-            !sample.GoesUp)
-        {
-            throw new InvalidOperationException("SelfCheck failed: feature/label values don't match the synthetic series.");
         }
     }
 }
