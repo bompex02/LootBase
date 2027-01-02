@@ -27,29 +27,48 @@ if (args is ["predict", var marketHashName])
     return;
 }
 
+// Read-only CV to try ideas without touching the live model:
+//   dotnet run -- cv-only   (compares unfiltered vs noise-filtered training)
+// Any other argument is rejected, so a typo can never fall through to the
+// final training + DB upload below
+if (args.Length > 0 && args is not ["cv-only"])
+{
+    throw new ArgumentException($"Unknown arguments: {string.Join(' ', args)}. Use 'predict <item>' or 'cv-only'.");
+}
+
 var dataset = await PriceTrendDataset.LoadAsync(db, PriceTrendTraining.HorizonDays);
+
+var cvOnly = args is ["cv-only"];
 
 // Cross-validate first: is the single-split number from before trustworthy,
 // or was it a lucky/unlucky slice of the timeline?
-Console.WriteLine($"\n--- {CrossValidationFolds}-fold rolling time-series cross-validation ---");
-var accuracies = new List<double>();
-var aucs = new List<double>();
-var fold = 1;
-
-foreach (var (foldTrain, foldTest) in dataset.RollingSplits(PriceTrendTraining.TestWindowDays, CrossValidationFolds))
+foreach (var dropNoise in cvOnly ? new[] { false, true } : [true])
 {
-    var foldModel = new PriceTrendModel();
-    foldModel.Train(foldTrain);
-    var metrics = foldModel.Evaluate(foldTest);
+    Console.WriteLine($"\n--- {CrossValidationFolds}-fold rolling time-series cross-validation (drop training noise: {dropNoise}) ---");
+    var accuracies = new List<double>();
+    var aucs = new List<double>();
+    var fold = 1;
 
-    accuracies.Add(metrics.Accuracy);
-    aucs.Add(metrics.AreaUnderRocCurve);
-    Console.WriteLine($"Fold {fold}: Accuracy {metrics.Accuracy:P2}, AUC {metrics.AreaUnderRocCurve:F3} ({foldTrain.Count:N0} train / {foldTest.Count:N0} test)");
-    fold++;
+    foreach (var (foldTrain, foldTest) in dataset.RollingSplits(PriceTrendTraining.TestWindowDays, CrossValidationFolds, dropNoise))
+    {
+        var foldModel = new PriceTrendModel();
+        foldModel.Train(foldTrain);
+        var metrics = foldModel.Evaluate(foldTest);
+
+        accuracies.Add(metrics.Accuracy);
+        aucs.Add(metrics.AreaUnderRocCurve);
+        Console.WriteLine($"Fold {fold}: Accuracy {metrics.Accuracy:P2}, AUC {metrics.AreaUnderRocCurve:F3} ({foldTrain.Count:N0} train / {foldTest.Count:N0} test)");
+        fold++;
+    }
+
+    Console.WriteLine($"Mean accuracy: {accuracies.Average():P2} (stddev {StdDev(accuracies):P2})");
+    Console.WriteLine($"Mean AUC:      {aucs.Average():F3} (stddev {StdDev(aucs):F3})");
 }
 
-Console.WriteLine($"Mean accuracy: {accuracies.Average():P2} (stddev {StdDev(accuracies):P2})");
-Console.WriteLine($"Mean AUC:      {aucs.Average():F3} (stddev {StdDev(aucs):F3})");
+if (cvOnly)
+{
+    return;
+}
 
 // Final model for serving: same training + DB upload the Api's retrain
 // endpoint uses, so a local run and a server-triggered run stay identical
