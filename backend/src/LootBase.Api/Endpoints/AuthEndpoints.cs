@@ -58,7 +58,7 @@ public static class AuthEndpoints
                 {
                     await refreshService.RefreshAsync(user.SteamId64, SteamGames.CounterStrike2, cancellationToken);
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException)
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
                 {
                     loggerFactory.CreateLogger(nameof(AuthEndpoints))
                         .LogWarning(ex, "Inventory sync on login failed for {SteamId64}", user.SteamId64);
