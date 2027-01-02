@@ -20,7 +20,9 @@ public sealed class PriceTrendDataset
     // guess - tune them against the weekly label/price/quantity distribution
     public const float MinAbsMove = 0.02f;
     public const decimal MinPrice = 0.10m;
-    public const int MinQuantity = 3;
+    // 76% of all Skinport snapshots have Quantity < 3, so anything above 1
+    // would throw away most of the data
+    public const int MinQuantity = 1;
 
     // Noise = samples whose label is mostly cent-level jitter: an (almost)
     // unchanged price counts as "down" otherwise, and cheap/illiquid items
@@ -244,7 +246,7 @@ public sealed class PriceTrendDataset
         if (NoiseOf(13m, 5, 0.54f) != NoiseFilter.None ||
             NoiseOf(13m, 5, 0f) != NoiseFilter.SmallMove ||
             NoiseOf(0.05m, 5, 0.5f) != NoiseFilter.CheapOrIlliquid ||
-            NoiseOf(13m, 1, 0.5f) != NoiseFilter.CheapOrIlliquid ||
+            NoiseOf(13m, 0, 0.5f) != NoiseFilter.CheapOrIlliquid ||
             NoiseOf(0.05m, 5, 0f) != NoiseFilter.All)
         {
             throw new InvalidOperationException("SelfCheck failed: noise filter thresholds.");
