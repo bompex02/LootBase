@@ -28,7 +28,7 @@ if (args is ["predict", var marketHashName])
 }
 
 // Read-only CV to try ideas without touching the live model:
-//   dotnet run -- cv-only   (compares unfiltered vs noise-filtered training)
+//   dotnet run -- cv-only   (compares training noise filters one by one)
 // Any other argument is rejected, so a typo can never fall through to the
 // final training + DB upload below
 if (args.Length > 0 && args is not ["cv-only"])
@@ -42,9 +42,9 @@ var cvOnly = args is ["cv-only"];
 
 // Cross-validate first: is the single-split number from before trustworthy,
 // or was it a lucky/unlucky slice of the timeline?
-foreach (var dropNoise in cvOnly ? new[] { false, true } : [true])
+foreach (var dropNoise in cvOnly ? Enum.GetValues<NoiseFilter>() : [NoiseFilter.All])
 {
-    Console.WriteLine($"\n--- {CrossValidationFolds}-fold rolling time-series cross-validation (drop training noise: {dropNoise}) ---");
+    Console.WriteLine($"\n--- {CrossValidationFolds}-fold rolling time-series cross-validation (drop from training: {dropNoise}) ---");
     var accuracies = new List<double>();
     var aucs = new List<double>();
     var fold = 1;
