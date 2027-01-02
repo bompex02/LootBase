@@ -15,13 +15,15 @@ public static class PriceTrendTraining
         PriceTrendModel Model,
         IReadOnlyList<TrainingSample> Train,
         IReadOnlyList<TrainingSample> Test,
-        BinaryClassificationMetrics Metrics);
+        TrendMetrics Metrics);
 
     public static async Task<Result> RunAsync(LootBaseDbContext db, CancellationToken cancellationToken = default)
     {
         var dataset = await PriceTrendDataset.LoadAsync(db, HorizonDays, cancellationToken);
-        var (train, test) = dataset.SplitByDate(TestWindowDays);
+        var (train, test, _) = dataset.SplitByDate(TestWindowDays);
 
+        // No prior-shift correction here: with the market-regime features it no
+        // longer helps (cv-only: raw accuracy wins in 3 of 4 folds)
         var model = new PriceTrendModel();
         model.Train(train);
         var metrics = model.Evaluate(test);
