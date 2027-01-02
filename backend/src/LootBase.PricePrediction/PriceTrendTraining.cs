@@ -15,16 +15,20 @@ public static class PriceTrendTraining
         PriceTrendModel Model,
         IReadOnlyList<TrainingSample> Train,
         IReadOnlyList<TrainingSample> Test,
-        BinaryClassificationMetrics Metrics);
+        TrendMetrics Metrics);
 
     public static async Task<Result> RunAsync(LootBaseDbContext db, CancellationToken cancellationToken = default)
     {
         var dataset = await PriceTrendDataset.LoadAsync(db, HorizonDays, cancellationToken);
-        var (train, test) = dataset.SplitByDate(TestWindowDays);
+        var (train, test, recent) = dataset.SplitByDate(TestWindowDays);
 
         var model = new PriceTrendModel();
         model.Train(train);
+        // Honest number first: shift estimated only from labels known before the test window
+        model.SetPriorShift(train, recent);
         var metrics = model.Evaluate(test);
+        // Then serve with the freshest labeled window (the test window itself)
+        model.SetPriorShift(train, test);
 
         var bytes = model.SaveToBytes();
         var artifact = await db.PriceTrendModelArtifacts.FindAsync([1], cancellationToken);

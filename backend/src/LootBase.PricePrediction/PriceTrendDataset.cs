@@ -29,9 +29,21 @@ public sealed class PriceTrendDataset
     // move by a single price tick
     private readonly IReadOnlyList<(DateOnly Date, TrainingSample Sample, NoiseFilter Noise)> dated;
 
-    private PriceTrendDataset(IReadOnlyList<(DateOnly Date, TrainingSample Sample, NoiseFilter Noise)> dated)
+    private readonly int horizonDays;
+
+    private PriceTrendDataset(IReadOnlyList<(DateOnly Date, TrainingSample Sample, NoiseFilter Noise)> dated, int horizonDays)
     {
         this.dated = dated;
+        this.horizonDays = horizonDays;
+    }
+
+    // Most recent labels that were fully known at `cutoff` (label = price
+    // horizonDays later), unfiltered: what the market looked like just before
+    // the model would have gone live. Used for the prior-shift correction
+    private IReadOnlyList<TrainingSample> RecentWindow(DateOnly cutoff, int windowDays)
+    {
+        var end = cutoff.AddDays(-horizonDays);
+        return dated.Where(d => d.Date > end.AddDays(-windowDays) && d.Date <= end).Select(d => d.Sample).ToList();
     }
 
     public IReadOnlyList<TrainingSample> All => dated.Select(d => d.Sample).ToList();
@@ -149,21 +161,21 @@ public sealed class PriceTrendDataset
         }
 
         Console.WriteLine($"Built {dated.Count:N0} training samples.");
-        return new PriceTrendDataset(dated);
+        return new PriceTrendDataset(dated, horizonDays);
     }
 
     /// <summary>
     /// Splits by date, not randomly: a random split would leak future prices of the
     /// same item into training and make the model look far better than it is.
     /// </summary>
-    public (IReadOnlyList<TrainingSample> Train, IReadOnlyList<TrainingSample> Test) SplitByDate(int testWindowDays, NoiseFilter dropFromTraining = NoiseFilter.All)
+    public (IReadOnlyList<TrainingSample> Train, IReadOnlyList<TrainingSample> Test, IReadOnlyList<TrainingSample> Recent) SplitByDate(int testWindowDays, NoiseFilter dropFromTraining = NoiseFilter.All)
     {
         var cutoff = dated.Max(d => d.Date).AddDays(-testWindowDays);
         var train = dated.Where(d => d.Date <= cutoff && (d.Noise & dropFromTraining) == 0).Select(d => d.Sample).ToList();
         var test = dated.Where(d => d.Date > cutoff).Select(d => d.Sample).ToList();
 
         Console.WriteLine($"Train: {train.Count:N0} (until {cutoff}), Test: {test.Count:N0}");
-        return (train, test);
+        return (train, test, RecentWindow(cutoff, testWindowDays));
     }
 
     /// <summary>
@@ -172,7 +184,7 @@ public sealed class PriceTrendDataset
     /// Never shuffles - a random/k-fold split would leak future prices into
     /// training and make every fold's score look better than it really is.
     /// </summary>
-    public IEnumerable<(IReadOnlyList<TrainingSample> Train, IReadOnlyList<TrainingSample> Test)> RollingSplits(int testWindowDays, int folds, NoiseFilter dropFromTraining = NoiseFilter.All)
+    public IEnumerable<(IReadOnlyList<TrainingSample> Train, IReadOnlyList<TrainingSample> Test, IReadOnlyList<TrainingSample> Recent)> RollingSplits(int testWindowDays, int folds, NoiseFilter dropFromTraining = NoiseFilter.All)
     {
         var lastDate = dated.Max(d => d.Date);
 
@@ -189,7 +201,7 @@ public sealed class PriceTrendDataset
                 yield break;
             }
 
-            yield return (train, test);
+            yield return (train, test, RecentWindow(testStart, testWindowDays));
         }
     }
 

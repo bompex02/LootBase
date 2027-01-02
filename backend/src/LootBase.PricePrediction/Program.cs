@@ -5,6 +5,7 @@ using Microsoft.EntityFrameworkCore;
 const int CrossValidationFolds = 4;
 
 PriceTrendDataset.SelfCheck();
+PriceTrendModel.SelfCheck();
 
 // Load the Postgres connection string from the environment variable (currently neon database), and connect to the database
 var connectionString = Environment.GetEnvironmentVariable("ConnectionStrings__LootBase")
@@ -49,15 +50,16 @@ foreach (var dropNoise in cvOnly ? Enum.GetValues<NoiseFilter>() : [NoiseFilter.
     var aucs = new List<double>();
     var fold = 1;
 
-    foreach (var (foldTrain, foldTest) in dataset.RollingSplits(PriceTrendTraining.TestWindowDays, CrossValidationFolds, dropNoise))
+    foreach (var (foldTrain, foldTest, foldRecent) in dataset.RollingSplits(PriceTrendTraining.TestWindowDays, CrossValidationFolds, dropNoise))
     {
         var foldModel = new PriceTrendModel();
         foldModel.Train(foldTrain);
+        foldModel.SetPriorShift(foldTrain, foldRecent);
         var metrics = foldModel.Evaluate(foldTest);
 
         accuracies.Add(metrics.Accuracy);
         aucs.Add(metrics.AreaUnderRocCurve);
-        Console.WriteLine($"Fold {fold}: Accuracy {metrics.Accuracy:P2}, AUC {metrics.AreaUnderRocCurve:F3} ({foldTrain.Count:N0} train / {foldTest.Count:N0} test)");
+        Console.WriteLine($"Fold {fold}: Accuracy {metrics.Accuracy:P2} (raw {metrics.UnadjustedAccuracy:P2}, majority {metrics.MajorityBaseline:P2}), AUC {metrics.AreaUnderRocCurve:F3} ({foldTrain.Count:N0} train / {foldTest.Count:N0} test)");
         fold++;
     }
 
