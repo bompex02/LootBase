@@ -6,14 +6,27 @@ namespace LootBase.PricePrediction;
 /// <summary>Loads daily Skinport snapshots and turns them into labeled, time-ordered training samples.</summary>
 public sealed class PriceTrendDataset
 {
-    private readonly IReadOnlyList<(DateOnly Date, TrainingSample Sample)> dated;
+    // Training-only noise filter (the test window stays unfiltered, so numbers
+    // remain comparable with earlier runs). ponytail: thresholds are a first
+    // guess - tune them against the weekly label/price/quantity distribution
+    public const float MinAbsMove = 0.02f;
+    public const decimal MinPrice = 0.10m;
+    public const int MinQuantity = 3;
 
-    private PriceTrendDataset(IReadOnlyList<(DateOnly Date, TrainingSample Sample)> dated)
+    // Noise = samples whose label is mostly cent-level jitter: an (almost)
+    // unchanged price counts as "down" otherwise, and cheap/illiquid items
+    // move by a single price tick
+    private readonly IReadOnlyList<(DateOnly Date, TrainingSample Sample, bool Noise)> dated;
+
+    private PriceTrendDataset(IReadOnlyList<(DateOnly Date, TrainingSample Sample, bool Noise)> dated)
     {
         this.dated = dated;
     }
 
     public IReadOnlyList<TrainingSample> All => dated.Select(d => d.Sample).ToList();
+
+    private static bool IsNoise(decimal price, int quantity, float futureReturn) =>
+        price < MinPrice || quantity < MinQuantity || Math.Abs(futureReturn) < MinAbsMove;
 
     private static float Return(decimal today, decimal lag) => lag == 0 ? 0f : (float)((today - lag) / lag);
 
@@ -91,7 +104,7 @@ public sealed class PriceTrendDataset
 
         Console.WriteLine($"Loaded {rows.Count:N0} daily snapshots.");
 
-        var dated = new List<(DateOnly Date, TrainingSample Sample)>();
+        var dated = new List<(DateOnly Date, TrainingSample Sample, bool Noise)>();
 
         foreach (var itemRows in rows.GroupBy(row => row.MarketHashName))
         {
@@ -118,7 +131,8 @@ public sealed class PriceTrendDataset
                     Volatility = Volatility([series[i - 3].Price, series[i - 2].Price, series[i - 1].Price, today.Price]),
                     QuantityTrend = Return(today.Quantity, series[i - 3].Quantity),
                     GoesUp = futurePrice > today.Price
-                }));
+                },
+                IsNoise(today.Price, today.Quantity, Return(futurePrice, today.Price))));
             }
         }
 
@@ -130,10 +144,10 @@ public sealed class PriceTrendDataset
     /// Splits by date, not randomly: a random split would leak future prices of the
     /// same item into training and make the model look far better than it is.
     /// </summary>
-    public (IReadOnlyList<TrainingSample> Train, IReadOnlyList<TrainingSample> Test) SplitByDate(int testWindowDays)
+    public (IReadOnlyList<TrainingSample> Train, IReadOnlyList<TrainingSample> Test) SplitByDate(int testWindowDays, bool dropTrainingNoise = true)
     {
         var cutoff = dated.Max(d => d.Date).AddDays(-testWindowDays);
-        var train = dated.Where(d => d.Date <= cutoff).Select(d => d.Sample).ToList();
+        var train = dated.Where(d => d.Date <= cutoff && !(dropTrainingNoise && d.Noise)).Select(d => d.Sample).ToList();
         var test = dated.Where(d => d.Date > cutoff).Select(d => d.Sample).ToList();
 
         Console.WriteLine($"Train: {train.Count:N0} (until {cutoff}), Test: {test.Count:N0}");
@@ -146,7 +160,7 @@ public sealed class PriceTrendDataset
     /// Never shuffles - a random/k-fold split would leak future prices into
     /// training and make every fold's score look better than it really is.
     /// </summary>
-    public IEnumerable<(IReadOnlyList<TrainingSample> Train, IReadOnlyList<TrainingSample> Test)> RollingSplits(int testWindowDays, int folds)
+    public IEnumerable<(IReadOnlyList<TrainingSample> Train, IReadOnlyList<TrainingSample> Test)> RollingSplits(int testWindowDays, int folds, bool dropTrainingNoise = true)
     {
         var lastDate = dated.Max(d => d.Date);
 
@@ -155,7 +169,7 @@ public sealed class PriceTrendDataset
             var testEnd = lastDate.AddDays(-testWindowDays * fold);
             var testStart = testEnd.AddDays(-testWindowDays);
 
-            var train = dated.Where(d => d.Date <= testStart).Select(d => d.Sample).ToList();
+            var train = dated.Where(d => d.Date <= testStart && !(dropTrainingNoise && d.Noise)).Select(d => d.Sample).ToList();
             var test = dated.Where(d => d.Date > testStart && d.Date <= testEnd).Select(d => d.Sample).ToList();
 
             if (train.Count == 0 || test.Count == 0)
@@ -216,6 +230,12 @@ public sealed class PriceTrendDataset
         // day 4: price 13, lag1 12 -> +8.33%, lag3 10 -> +30%
         // volatility over [10,11,12,13]: mean 11.5, stddev ~1.118 -> ~0.0972
         // quantity stays 5 the whole series -> QuantityTrend 0
+        // dead zone + price/quantity floor
+        if (IsNoise(13m, 5, 0.54f) || !IsNoise(13m, 5, 0f) || !IsNoise(0.05m, 5, 0.5f) || !IsNoise(13m, 1, 0.5f))
+        {
+            throw new InvalidOperationException("SelfCheck failed: noise filter thresholds.");
+        }
+
         var sample = dated[0].Sample;
         if (sample.Price != 13f ||
             Math.Abs(sample.Return1 - 1f / 12f) > 0.001f ||
