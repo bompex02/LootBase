@@ -41,7 +41,7 @@ public static class PredictionEndpoints
         CancellationToken cancellationToken)
     {
         var predictions = new Dictionary<string, PricePredictionDto>();
-        if (await modelHolder.GetModelAsync() is not { } model)
+        if (await modelHolder.GetModelAsync() is not { } loaded)
         {
             return predictions;
         }
@@ -51,7 +51,7 @@ public static class PredictionEndpoints
             var uncached = new List<string>();
             foreach (var name in marketHashNames.Distinct())
             {
-                if (!cache.TryGetValue(CacheKey(name), out CachedPrediction? cached))
+                if (!cache.TryGetValue(CacheKey(loaded, name), out CachedPrediction? cached))
                 {
                     uncached.Add(name);
                 }
@@ -67,7 +67,7 @@ public static class PredictionEndpoints
             }
 
             var features = (await PriceTrendDataset.GetLatestFeaturesAsync(db, uncached, cancellationToken)).ToList();
-            var results = model.Predict(features.Select(feature => feature.Value).ToList());
+            var results = loaded.Model.Predict(features.Select(feature => feature.Value).ToList());
 
             // TTL-only cache, no date in the key: the entry simply falls out
             // ~24h after it was written, so the next request recomputes
@@ -75,13 +75,13 @@ public static class PredictionEndpoints
             {
                 var dto = new PricePredictionDto(results[i].GoesUp, results[i].Probability);
                 predictions[features[i].Key] = dto;
-                cache.Set(CacheKey(features[i].Key), new CachedPrediction(dto), CacheDuration);
+                cache.Set(CacheKey(loaded, features[i].Key), new CachedPrediction(dto), CacheDuration);
             }
 
             // Remember "not enough history" too, so those items skip the feature query until the entry expires
             foreach (var name in uncached.Where(name => !predictions.ContainsKey(name)))
             {
-                cache.Set(CacheKey(name), new CachedPrediction(null), CacheDuration);
+                cache.Set(CacheKey(loaded, name), new CachedPrediction(null), CacheDuration);
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -92,7 +92,9 @@ public static class PredictionEndpoints
         return predictions;
     }
 
-    private static string CacheKey(string marketHashName) => $"prediction:{marketHashName}";
+    // TrainedAt is the model version: after a retrain, predictions of the old model are no longer found
+    private static string CacheKey(PriceTrendModelHolder.LoadedModel loaded, string marketHashName) =>
+        $"prediction:{loaded.TrainedAt.Ticks}:{marketHashName}";
 
     // Null Prediction = the item lacks enough history
     private sealed record CachedPrediction(PricePredictionDto? Prediction);

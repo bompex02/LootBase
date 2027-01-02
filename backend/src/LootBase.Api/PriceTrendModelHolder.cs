@@ -19,14 +19,14 @@ public sealed class PriceTrendModelHolder(
     private volatile LoadedModel? loaded;
     private long nextCheckAtTicks;
 
-    public async Task<PriceTrendModel?> GetModelAsync()
+    public async Task<LoadedModel?> GetModelAsync()
     {
         var current = loaded;
 
         // Requests never queue up behind a reload: if one is running, they use the current model
         if (DateTimeOffset.UtcNow.UtcTicks < Interlocked.Read(ref nextCheckAtTicks) || !await reloadGate.WaitAsync(0))
         {
-            return current?.Model;
+            return current;
         }
 
         try
@@ -48,7 +48,7 @@ public sealed class PriceTrendModelHolder(
                 .FirstOrDefaultAsync();
             if (trainedAt is null || trainedAt == current?.TrainedAt)
             {
-                return current?.Model;
+                return current;
             }
 
             var bytes = await db.PriceTrendModelArtifacts
@@ -59,12 +59,12 @@ public sealed class PriceTrendModelHolder(
             var reloaded = new LoadedModel(PriceTrendModel.LoadFromBytes(bytes), trainedAt.Value);
             loaded = reloaded;
             logger.LogInformation("Loaded price-trend model trained at {TrainedAt}.", trainedAt);
-            return reloaded.Model;
+            return reloaded;
         }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Checking for a newer price-trend model failed; keeping the current one.");
-            return current?.Model;
+            return current;
         }
         finally
         {
@@ -75,5 +75,5 @@ public sealed class PriceTrendModelHolder(
     // Makes the next GetModelAsync check the DB right away instead of waiting out the interval
     public void Invalidate() => Interlocked.Exchange(ref nextCheckAtTicks, 0);
 
-    private sealed record LoadedModel(PriceTrendModel Model, DateTime TrainedAt);
+    public sealed record LoadedModel(PriceTrendModel Model, DateTime TrainedAt);
 }
