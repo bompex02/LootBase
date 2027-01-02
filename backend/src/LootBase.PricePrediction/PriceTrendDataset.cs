@@ -76,6 +76,62 @@ public sealed class PriceTrendDataset
 
     private static readonly int[] MarketLags = [1, 3, 7];
 
+    // Snapshots can exist in several currencies (unique per name + currency + date);
+    // training and serving only ever look at this one
+    private const string Currency = "EUR";
+
+    // Last write wins instead of throwing: one odd duplicate row must not take
+    // down a whole training run or prediction batch
+    private static Dictionary<DateOnly, decimal> ByDate(IEnumerable<Row> rows)
+    {
+        var result = new Dictionary<DateOnly, decimal>();
+        foreach (var row in rows)
+        {
+            result[row.Date] = row.Price;
+        }
+
+        return result;
+    }
+
+    // Market state per date, shared by all live predictions: it is the same for
+    // every item, so compute it once per date and reuse it for an hour
+    // ponytail: in-process cache - per instance when scaled out, which is fine
+    private static readonly SemaphoreSlim MarketLock = new(1, 1);
+    private static readonly Dictionary<DateOnly, (Market Market, DateTime ExpiresAt)> MarketCache = [];
+    private static readonly TimeSpan MarketCacheTtl = TimeSpan.FromHours(1);
+
+    private static async Task<Dictionary<DateOnly, Market>> GetMarketAsync(LootBaseDbContext db, IReadOnlySet<DateOnly> dates, CancellationToken cancellationToken)
+    {
+        await MarketLock.WaitAsync(cancellationToken);
+        try
+        {
+            var now = DateTime.UtcNow;
+            var missing = dates.Where(d => !MarketCache.TryGetValue(d, out var cached) || cached.ExpiresAt < now).ToHashSet();
+            if (missing.Count > 0)
+            {
+                var needed = missing.SelectMany(d => MarketLags.Prepend(0).Select(days => d.AddDays(-days))).Distinct().ToList();
+                var rows = (await db.ItemPriceSnapshots
+                    .AsNoTracking()
+                    .Where(s => s.Source == "skinport" && s.Currency == Currency && s.Price != null && needed.Contains(s.CapturedDate))
+                    .Select(s => new { s.MarketHashName, s.CapturedDate, Price = s.Price!.Value, s.Quantity })
+                    .ToListAsync(cancellationToken))
+                    .Select(s => new Row(s.MarketHashName, s.CapturedDate, s.Price, s.Quantity))
+                    .ToList();
+
+                foreach (var (date, market) in BuildMarket(rows, missing))
+                {
+                    MarketCache[date] = (market, now + MarketCacheTtl);
+                }
+            }
+
+            return dates.ToDictionary(d => d, d => MarketCache.TryGetValue(d, out var cached) ? cached.Market : default);
+        }
+        finally
+        {
+            MarketLock.Release();
+        }
+    }
+
     /// <summary>
     /// Average trailing return over 1/3/7 calendar days and the share of items above
     /// their price 7 days ago, per date. Exact-date lookups only. One definition for
@@ -170,7 +226,7 @@ public sealed class PriceTrendDataset
     {
         var latest = await db.ItemPriceSnapshots
             .AsNoTracking()
-            .Where(s => marketHashNames.Contains(s.MarketHashName) && s.Source == "skinport" && s.Price != null)
+            .Where(s => marketHashNames.Contains(s.MarketHashName) && s.Source == "skinport" && s.Currency == Currency && s.Price != null)
             .GroupBy(s => s.MarketHashName)
             .Select(group => new
             {
@@ -190,27 +246,27 @@ public sealed class PriceTrendDataset
             return [];
         }
 
-        // All items on the dates the features look at: gives the market state and
-        // the long lags in one go. ponytail: ~6 dates x all items per call (tens of
-        // thousands of rows) - cache per day if /api/predictions ever gets hit hard
+        // Long lags only for the requested items; the market state (all items) comes
+        // from the shared per-date cache
         var todays = ready.Select(item => item.LastFour[0].CapturedDate).ToHashSet();
-        var needed = todays
-            .SelectMany(d => new[] { 0, 1, 3, 7, 14, 30 }.Select(days => d.AddDays(-days)))
+        var lagDates = todays
+            .SelectMany(d => new[] { 0, 7, 14, 30 }.Select(days => d.AddDays(-days)))
             .Distinct()
             .ToList();
 
         var history = (await db.ItemPriceSnapshots
             .AsNoTracking()
-            .Where(s => s.Source == "skinport" && s.Price != null && needed.Contains(s.CapturedDate))
+            .Where(s => marketHashNames.Contains(s.MarketHashName) && s.Source == "skinport" && s.Currency == Currency &&
+                s.Price != null && lagDates.Contains(s.CapturedDate))
             .Select(s => new { s.MarketHashName, s.CapturedDate, Price = s.Price!.Value, s.Quantity })
             .ToListAsync(cancellationToken))
             .Select(s => new Row(s.MarketHashName, s.CapturedDate, s.Price, s.Quantity))
             .ToList();
 
-        var market = BuildMarket(history, todays);
+        var market = await GetMarketAsync(db, todays, cancellationToken);
         var priceByItem = history
             .GroupBy(row => row.Item)
-            .ToDictionary(g => g.Key, g => g.ToDictionary(row => row.Date, row => row.Price));
+            .ToDictionary(g => g.Key, g => ByDate(g));
 
         return ready.ToDictionary(item => item.MarketHashName, item =>
         {
@@ -233,7 +289,7 @@ public sealed class PriceTrendDataset
         foreach (var itemRows in rows.GroupBy(row => row.Item))
         {
             var series = itemRows.OrderBy(row => row.Date).ToList();
-            var priceByDate = series.ToDictionary(row => row.Date, row => row.Price);
+            var priceByDate = ByDate(series);
 
             // Start at 3 so the lag features always exist
             for (var i = 3; i < series.Count; i++)
@@ -261,7 +317,7 @@ public sealed class PriceTrendDataset
         // Project in the query instead of materializing full entities
         var rows = (await db.ItemPriceSnapshots
             .AsNoTracking()
-            .Where(snapshot => snapshot.Source == "skinport" && snapshot.Price != null)
+            .Where(snapshot => snapshot.Source == "skinport" && snapshot.Currency == Currency && snapshot.Price != null)
             .Select(snapshot => new
             {
                 snapshot.MarketHashName,
