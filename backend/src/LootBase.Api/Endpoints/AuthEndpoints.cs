@@ -1,5 +1,6 @@
 using System.Security.Claims;
 using LootBase.Application.Abstractions.Auth;
+using LootBase.Application.Abstractions.Inventory;
 using LootBase.Application.Abstractions.Persistence;
 using LootBase.Domain.Games;
 using LootBase.Infrastructure.Auth.Steam;
@@ -12,6 +13,7 @@ namespace LootBase.Api.Endpoints;
 public static class AuthEndpoints
 {
     public const string SteamIdCookieName = "lootbase.steamId64";
+    private static readonly TimeSpan LoginSyncCooldown = TimeSpan.FromMinutes(10);
 
     public static IEndpointRouteBuilder MapAuthEndpoints(this IEndpointRouteBuilder app)
     {
@@ -26,6 +28,8 @@ public static class AuthEndpoints
             ISteamProfileClient steamProfiles,
             IUserRepository users,
             IOptions<SteamOptions> options,
+            IInventoryRefreshService refreshService,
+            ILoggerFactory loggerFactory,
             CancellationToken cancellationToken) =>
         {
             var query = httpContext.Request.Query.ToDictionary(
@@ -45,6 +49,21 @@ public static class AuthEndpoints
                 profile.PersonaName,
                 profile.AvatarUrl,
                 cancellationToken);
+
+            // ponytail: awaited so the inventory is there on landing; move to a background job if Steam gets slow
+            if (user.LastInventoryRefreshAt is null
+                || DateTimeOffset.UtcNow - user.LastInventoryRefreshAt > LoginSyncCooldown)
+            {
+                try
+                {
+                    await refreshService.RefreshAsync(user.SteamId64, SteamGames.CounterStrike2, cancellationToken);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    loggerFactory.CreateLogger(nameof(AuthEndpoints))
+                        .LogWarning(ex, "Inventory sync on login failed for {SteamId64}", user.SteamId64);
+                }
+            }
 
             var claims = new List<Claim>
             {
